@@ -51,6 +51,24 @@ go run firmware/tools/simulate_nodes.go
 
 ---
 
+## 📚 Subsystem Documentation Directory
+
+If you are new to the platform or exploring specific subsystems, each directory contains its own dedicated, in-depth documentation:
+
+| Subsystem / Module | Deep-Dive Documentation | Key Topics Covered |
+| :--- | :--- | :--- |
+| **⚙️ Backend API & Ingestion** | **[`backend/README.md`](backend/README.md)** | Go 1.24 REST API, Paho MQTT subscriber, tenant-scoped SSE broker, Redis L1 cache, BOLA security, and 21 unit tests. |
+| **📊 Frontend Dashboard** | **[`frontend/README.md`](frontend/README.md)** | React 18 + Vite 6 UI, Operator Cockpit, auto-scaling radial gauges, Chart.js trends, FCM push manager, and Nginx reverse proxy. |
+| **📡 Edge Firmware (Root)** | **[`firmware/README.md`](firmware/README.md)** | ESP32 + DHT22 architecture, 8s DHCP reconnect backoff, MQTT LWT status, two-way downlink actuation, and offline node simulator. |
+| **⚡ ESP32 PlatformIO Node** | **[`firmware/esp32-dht22/README.md`](firmware/esp32-dht22/README.md)** | PlatformIO build setup, ArduinoJson 7 migration, compile-time `config.h` provisioning, and fail-safe dual-partition OTA. |
+| **🐳 Container Infrastructure** | **[`infra/README.md`](infra/README.md)** | Docker Compose services (TimescaleDB, Mosquitto, Redis, Backend, Frontend), volumes, healthchecks, and `init.sql` migrations. |
+| **🔔 FCM Mobile Push Alerts** | **[`infra/fcm/README.md`](infra/fcm/README.md)** | Google Cloud Firebase service account setup, HTTP v1 API OAuth2 RS256 token minting, and mobile lockscreen notifications. |
+| **📑 Engineering Docs Hub** | **[`docs/README.md`](docs/README.md)** | System architecture overview, API specifications, database design index, and hardware pinout index. |
+| **🗄️ Database Schema & Rollups** | **[`docs/database_schema.md`](docs/database_schema.md)** | TimescaleDB hypertable partitioning, continuous aggregates (`1m`/`5m`/`1h`), and 10k retention engine. |
+| **🔌 Hardware Wiring Guide** | **[`docs/esp32_dht22_wiring_guide.md`](docs/esp32_dht22_wiring_guide.md)** | ESP32 DevKit pinout schematics, DHT22 pull-up resistor wiring, AC/DC relay connections, and status LEDs. |
+
+---
+
 ## 🧭 Complete End-to-End User Journey
 
 ```mermaid
@@ -399,7 +417,7 @@ iot-platform/
 │   │   ├── notifications.go       # Slack, Discord, Webhooks & FCM HTTP v1 push engine
 │   │   ├── sse.go                 # Zero-latency Server-Sent Events broker
 │   │   ├── handlers.go            # Device CRUD, channel linking, downsampling & commands
-│   │   └── handlers_test.go       # Comprehensive unit tests (20 suites)
+│   │   └── handlers_test.go       # Comprehensive unit tests (21 suites)
 │   ├── redis/                     # Redis L1 high-speed caching & rate limiting client
 │   ├── models/                    # Data transfer objects & models
 │   ├── mqtt/                      # Paho MQTT subscriber & command publisher
@@ -441,6 +459,17 @@ iot-platform/
     ├── database_schema.md         # TimescaleDB hypertable schema design
     └── esp32_dht22_wiring_guide.md# Hardware pinout & wiring schematics
 ```
+
+### Quick Links to Internal Guides:
+* ⚙️ **Backend REST API & Ingestion Engine:** [`backend/README.md`](backend/README.md)
+* 📊 **Frontend React & Vite Cockpit:** [`frontend/README.md`](frontend/README.md)
+* 📡 **Edge Firmware Architecture & Downlink:** [`firmware/README.md`](firmware/README.md)
+* ⚡ **ESP32 + DHT22 PlatformIO Project:** [`firmware/esp32-dht22/README.md`](firmware/esp32-dht22/README.md)
+* 🐳 **Docker Infrastructure & Multi-Container Setup:** [`infra/README.md`](infra/README.md)
+* 🔔 **Firebase Cloud Messaging (FCM) Credentials:** [`infra/fcm/README.md`](infra/fcm/README.md)
+* 📑 **Engineering Specifications & Schematics Hub:** [`docs/README.md`](docs/README.md)
+* 🗄️ **TimescaleDB Database Schema & Aggregates:** [`docs/database_schema.md`](docs/database_schema.md)
+* 🔌 **ESP32 & DHT22 Hardware Wiring Guide:** [`docs/esp32_dht22_wiring_guide.md`](docs/esp32_dht22_wiring_guide.md)
 
 ---
 
