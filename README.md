@@ -10,6 +10,7 @@
 [![ESP32](https://img.shields.io/badge/Firmware-ESP32_+_DHT22-E7352C?style=flat&logo=espressif)](https://espressif.com)
 [![Docker](https://img.shields.io/badge/Docker-Compose_Ready-2496ED?style=flat&logo=docker)](https://docker.com)
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind-v3-38B2AC?style=flat&logo=tailwind-css)](https://tailwindcss.com)
+[![Tests](https://img.shields.io/badge/Unit_Tests-21_Passing-success?style=flat&logo=go)](https://golang.org)
 
 A high-performance, enterprise-grade multi-tenant IoT platform designed for high-throughput time-series telemetry ingestion, distributed Redis L1 caching, zero-latency SSE streaming, Google Firebase Cloud Messaging (FCM) mobile push alerts, two-way hardware actuation, auto-scaling radial gauges, TimescaleDB continuous aggregates, data exports, remote OTA firmware updates, and single-command containerization.
 
@@ -210,17 +211,20 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 - **Formats:** Download CSV or JSON formatted history straight from the chart toolbar.
 
 ### 7. Over-the-Air (OTA) Updates & Device Provisioning
-- **Per-Device Auth Tokens:** Secure token generation and rotation endpoint `POST /api/v1/devices/{id}/token` with synchronized 1-click clipboard copy from the operator dashboard.
-- **Binary Distribution:** Multipart `.bin` binary uploads, SHA-256 verification, and downlink OTA commands.
+- **Per-Device Auth Tokens:** Cryptographically random token generation (`crypto/rand`) and rotation endpoint `POST /api/v1/devices/{id}/token` with synchronized 1-click clipboard copy from the operator dashboard.
+- **Dual Provisioning Architecture:** Supports both Dashboard UI Pre-Registration (`AddDeviceModal.jsx`) and Zero-Touch Auto-Provisioning on edge hardware startup.
+- **Persistent Firmware Storage:** Dedicated Docker volume (`firmware_data:/app/data/firmware`) preserves uploaded `.bin` firmware packages across container upgrades.
+- **Binary Distribution:** Multipart `.bin` binary uploads, SHA-256 verification, and downlink OTA commands executed via ESP32 `httpUpdate.update()`.
 
 ### 8. End-to-End Multi-Stage Containerization
-- **Backend:** `golang:1.24-alpine` → `alpine:3.20` with integrated healthchecks.
+- **Backend:** `golang:1.24-alpine` → `alpine:3.20` with integrated healthchecks and persistent firmware volumes.
 - **Frontend:** `node:20-alpine` → `nginx:alpine` with reverse proxy and SSE buffering disabled.
-- **Orchestration:** Single root [`docker-compose.yml`](docker-compose.yml) managing explicit startup dependencies (`mosquitto: condition: service_started`, `postgres: condition: service_healthy`).
+- **Orchestration:** Single root [`docker-compose.yml`](docker-compose.yml) managing explicit startup dependencies (`mosquitto: condition: service_started`, `postgres: condition: service_healthy`, `redis: condition: service_started`).
 
 ### 9. Resilient MQTT Ingestion & Auto-Healing Worker
 - **Zero-Drop Auto-Reconnect:** The Go backend features an asynchronous 5-second health worker that continuously verifies broker connectivity via `MQTTService.IsConnected()`.
 - **Cold-Boot Fault Tolerance:** If Mosquitto boots after the backend or restarts dynamically, the worker automatically re-establishes the connection and re-subscribes to all telemetry channels.
+- **Stable DHCP Reconnection Backoff:** Microcontroller firmware starts with an 8,000 ms backoff (`INITIAL_BACKOFF_MS = 8000`) ensuring the ESP32 never aborts during DHCP negotiation.
 - **Unlimited Fleet Scaling:** Workspaces have **zero artificial device caps**. New hardware nodes streaming with your workspace tenant UUID automatically self-register on their first telemetry packet.
 
 ### 10. Automated Global Telemetry Retention & Pruning (10,000 Record Cap)
@@ -234,14 +238,14 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 - **60-Second Silence Heartbeat Worker:** Go backend continuously monitors telemetry transmission timestamps, automatically transitioning silent nodes to `"offline"` state.
 - **Dynamic SSE Status Badges:** The React dashboard listens to `device_status` events and shifts device badges between active green and offline gray in real-time without page reload.
 
-### 12. Enterprise Security, Tenant Scoping & RBAC Hardening
+### 12. Enterprise Security, Tenant Scoping & BOLA Immunity
+- **Broken Object Level Authorization (BOLA) Prevention:** Strict caller ownership checks (`h.userOwnsTenant`) protect all device actuation commands (`POST /commands`), OTA updates (`POST /ota`), token regeneration (`POST /token`), device deletions (`DELETE /devices/{id}`), and telemetry exports. Cross-tenant access attempts return `403 Forbidden`.
+- **Tenant-Scoped SSE Streaming Broker:** Real-time Server-Sent Events broker (`/api/v1/telemetry/stream`) enforces workspace isolation via `BroadcastTenant()`. Non-admin subscribers receive events exclusively for their authorized workspace, eliminating cross-tenant leakage.
+- **Cascaded Device Deletions:** Deleting a device purges all corresponding entries from `devices`, `latest_telemetry`, `telemetry`, and `device_commands` to prevent dangling orphaned state.
 - **JWT Authorization Precedence:** Go backend strictly prioritizes user JWT session claims (`Authorization: Bearer <jwt>` and `?token=<jwt>`) over static admin API keys, preventing privilege escalation.
 - **Client-Side Secret Elimination:** Removed static admin fallback secrets from frontend bundles; all web UI interactions are authenticated via signed JWT tokens.
-- **Authenticated SSE Streaming:** The real-time Server-Sent Events broker (`/api/v1/telemetry/stream`) enforces authentication via JWT Bearer headers, query tokens (`?token=`), or API keys (`?api_key=`), blocking unauthenticated eavesdropping on telemetry and alerts.
-- **Strict Multi-Tenant Scoping:** All critical endpoints (`/devices`, `/tenants`, `/channels`, `/rules`, `/alarms`, `/telemetry/*`) strictly enforce tenant ownership. Non-admin users can only view and manage resources within their own workspaces.
-- **Workspace & Device Deletion Guards:** System workspaces (such as `default-org` or UUID `a0000000-0000-0000-0000-000000000001`) and workspaces owned by other users cannot be deleted by regular users. Bulk device wipe (`POST /api/v1/devices/reset`) is strictly locked to platform administrators.
+- **Workspace Deletion Guards:** System workspaces (such as `default-org` or UUID `a0000000-0000-0000-0000-000000000001`) and workspaces owned by other users cannot be deleted by regular users.
 - **IP-Based Login Rate Limiting:** Sliding-window rate limiter prevents automated brute-force attacks on `/api/v1/auth/login`.
-- **Relational Persistence for Integrations:** Alert notification channels (Slack, Discord, custom Webhooks) and OTA firmware packages are persistently stored in relational PostgreSQL tables with automatic schema migrations.
 
 ### 13. Distributed Redis L1 Caching & Session Management
 - **Sub-Millisecond Read Acceleration:** Dedicated Redis 7 container caches latest telemetry snapshots (`GET /api/v1/devices/{id}/telemetry/latest`), continuous aggregate queries, and user sessions.

@@ -37,6 +37,18 @@ services:
     networks:
       - iot_network
 
+  redis:
+    image: redis:7-alpine
+    container_name: iot_redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - iot_network
+
   backend:
     build:
       context: ..
@@ -47,15 +59,33 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      mosquitto:
+        condition: service_started
+      redis:
+        condition: service_started
     environment:
       PORT: "8080"
-      DATABASE_URL: "postgres://${POSTGRES_USER:-iot_user}:${POSTGRES_PASSWORD:-iot_secure_password}@postgres:5432/${POSTGRES_DB:-iot_platform}?sslmode=disable"
-      MQTT_BROKER: "tcp://mosquitto:1883"
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-iot_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-iot_secure_password}
+      POSTGRES_DB: ${POSTGRES_DB:-iot_platform}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ""
+      MQTT_HOST: mosquitto
+      MQTT_PORT: "1883"
+      MQTT_BROKER_URL: "tcp://mosquitto:1883"
       MQTT_CLIENT_ID: "iot-backend-service"
       ADMIN_API_KEY: "${ADMIN_API_KEY:-iot_admin_secret_key_2026}"
       ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-admin123}"
       JWT_SECRET: "${JWT_SECRET:-iot_jwt_super_secret_key_2026}"
+      MAX_TELEMETRY_RECORDS: "${MAX_TELEMETRY_RECORDS:-10000}"
+      TELEMETRY_PRUNE_INTERVAL_SEC: "${TELEMETRY_PRUNE_INTERVAL_SEC:-30}"
+    volumes:
+      - ./fcm:/etc/fcm:ro
+      - firmware_data:/app/data/firmware
     ports:
       - "8080:8080"
     healthcheck:
@@ -84,6 +114,8 @@ services:
 volumes:
   pgdata:
   mosquitto_data:
+  redis_data:
+  firmware_data:
 
 networks:
   iot_network:

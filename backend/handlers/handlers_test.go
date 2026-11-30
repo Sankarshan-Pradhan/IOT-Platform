@@ -675,6 +675,7 @@ func TestDownlinkDeviceCommands(t *testing.T) {
 	cmdBody := []byte(`{"action":"set_relay","payload":{"relay_id":1,"state":true}}`)
 	req := httptest.NewRequest("POST", "/api/v1/devices/test-node-downlink/commands", bytes.NewBuffer(cmdBody))
 	req.SetPathValue("id", "test-node-downlink")
+	req.Header.Set("X-API-Key", api.AdminAPIKey)
 	rec := httptest.NewRecorder()
 
 	api.SendCommand(rec, req)
@@ -741,6 +742,7 @@ func TestNotificationChannels(t *testing.T) {
 	// 1. Create notification channel
 	chPayload := []byte(`{"name":"Discord Ops Room","type":"discord","target_url":"https://discord.com/api/webhooks/test","severity":"CRITICAL"}`)
 	req := httptest.NewRequest("POST", "/api/v1/notifications/channels", bytes.NewBuffer(chPayload))
+	req.Header.Set("X-API-Key", api.AdminAPIKey)
 	rec := httptest.NewRecorder()
 	api.CreateNotificationChannel(rec, req)
 
@@ -755,6 +757,7 @@ func TestNotificationChannels(t *testing.T) {
 
 	// 2. List notification channels
 	listReq := httptest.NewRequest("GET", "/api/v1/notifications/channels", nil)
+	listReq.Header.Set("X-API-Key", api.AdminAPIKey)
 	listRec := httptest.NewRecorder()
 	api.GetNotificationChannels(listRec, listReq)
 
@@ -765,6 +768,7 @@ func TestNotificationChannels(t *testing.T) {
 	// 3. Delete channel
 	delReq := httptest.NewRequest("DELETE", "/api/v1/notifications/channels/"+chID, nil)
 	delReq.SetPathValue("id", chID)
+	delReq.Header.Set("X-API-Key", api.AdminAPIKey)
 	delRec := httptest.NewRecorder()
 	api.DeleteNotificationChannel(delRec, delReq)
 
@@ -879,6 +883,7 @@ func TestDeviceProvisioningAndOTA(t *testing.T) {
 	// 1. Regenerate Device Auth Token
 	tokReq := httptest.NewRequest("POST", "/api/v1/devices/"+devID+"/token", nil)
 	tokReq.SetPathValue("id", devID)
+	tokReq.Header.Set("X-API-Key", api.AdminAPIKey)
 	tokRec := httptest.NewRecorder()
 	api.RegenerateDeviceToken(tokRec, tokReq)
 
@@ -896,6 +901,7 @@ func TestDeviceProvisioningAndOTA(t *testing.T) {
 	otaPayload := []byte(`{"version":"v1.2.0","filename":"esp32_firmware_v1.2.0.bin"}`)
 	otaReq := httptest.NewRequest("POST", "/api/v1/devices/"+devID+"/ota", bytes.NewBuffer(otaPayload))
 	otaReq.SetPathValue("id", devID)
+	otaReq.Header.Set("X-API-Key", api.AdminAPIKey)
 	otaRec := httptest.NewRecorder()
 	api.TriggerDeviceOTA(otaRec, otaReq)
 
@@ -1318,4 +1324,176 @@ func TestFirebaseCloudMessaging(t *testing.T) {
 		t.Fatalf("expected 200 OK on DeleteFCMToken, got %d", delRec.Code)
 	}
 }
+
+func TestMultiTenantSecurityAndBOLAIsolation(t *testing.T) {
+	api := NewAPIHandler(nil, "secure_jwt_secret_12345")
+	pub := &mockPublisher{}
+	api.SetMQTTPublisher(pub)
+
+	now := time.Now().UTC()
+
+	// 1. Setup Tenant Alice and Tenant Bob
+	tAlice := models.Tenant{
+		ID:        "t-alice-uuid-001",
+		Name:      "Alice Lab",
+		Slug:      "alice-lab",
+		OwnerID:   "usr-alice-001",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	tBob := models.Tenant{
+		ID:        "t-bob-uuid-002",
+		Name:      "Bob Enterprise",
+		Slug:      "bob-enterprise",
+		OwnerID:   "usr-bob-002",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	api.memTenants[tAlice.ID] = tAlice
+	api.memTenants[tBob.ID] = tBob
+
+	// Setup Devices
+	devAlice := models.Device{
+		ID:        "d-uuid-alice-01",
+		TenantID:  tAlice.ID,
+		DeviceID:  "dev-alice-01",
+		Name:      "Alice Sensor",
+		Status:    "online",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	devBob := models.Device{
+		ID:        "d-uuid-bob-01",
+		TenantID:  tBob.ID,
+		DeviceID:  "dev-bob-01",
+		Name:      "Bob Critical Relay",
+		Status:    "online",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	api.memDevices[devAlice.ID] = devAlice
+	api.memDevices[devAlice.DeviceID] = devAlice
+	api.memDevices[devBob.ID] = devBob
+	api.memDevices[devBob.DeviceID] = devBob
+
+	// Generate JWTs
+	uAlice := models.User{ID: "usr-alice-001", Username: "alice", Role: "user"}
+	aliceToken, _, _ := api.GenerateJWT(uAlice, tAlice.ID, 2*time.Hour)
+
+	uBob := models.User{ID: "usr-bob-002", Username: "bob", Role: "user"}
+	bobToken, _, _ := api.GenerateJWT(uBob, tBob.ID, 2*time.Hour)
+
+	// ---------------------------------------------------------
+	// A. BOLA: Alice attempts to SendCommand to Bob's device
+	// ---------------------------------------------------------
+	cmdPayload := []byte(`{"action":"set_relay","payload":{"state":true}}`)
+	cmdReq := httptest.NewRequest("POST", "/api/v1/devices/"+devBob.DeviceID+"/commands", bytes.NewBuffer(cmdPayload))
+	cmdReq.SetPathValue("id", devBob.DeviceID)
+	cmdReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	cmdRec := httptest.NewRecorder()
+	api.SendCommand(cmdRec, cmdReq)
+	if cmdRec.Code != http.StatusForbidden {
+		t.Fatalf("BOLA vulnerability! Expected 403 Forbidden for cross-tenant SendCommand, got %d: %s", cmdRec.Code, cmdRec.Body.String())
+	}
+
+	// ---------------------------------------------------------
+	// B. BOLA: Alice attempts to Trigger OTA on Bob's device
+	// ---------------------------------------------------------
+	otaPayload := []byte(`{"version":"v9.9.9","filename":"malicious.bin"}`)
+	otaReq := httptest.NewRequest("POST", "/api/v1/devices/"+devBob.DeviceID+"/ota", bytes.NewBuffer(otaPayload))
+	otaReq.SetPathValue("id", devBob.DeviceID)
+	otaReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	otaRec := httptest.NewRecorder()
+	api.TriggerDeviceOTA(otaRec, otaReq)
+	if otaRec.Code != http.StatusForbidden {
+		t.Fatalf("BOLA vulnerability! Expected 403 Forbidden for cross-tenant TriggerDeviceOTA, got %d: %s", otaRec.Code, otaRec.Body.String())
+	}
+
+	// ---------------------------------------------------------
+	// C. BOLA: Alice attempts to Regenerate Token on Bob's device
+	// ---------------------------------------------------------
+	tokReq := httptest.NewRequest("POST", "/api/v1/devices/"+devBob.DeviceID+"/token", nil)
+	tokReq.SetPathValue("id", devBob.DeviceID)
+	tokReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	tokRec := httptest.NewRecorder()
+	api.RegenerateDeviceToken(tokRec, tokReq)
+	if tokRec.Code != http.StatusForbidden {
+		t.Fatalf("BOLA vulnerability! Expected 403 Forbidden for cross-tenant RegenerateDeviceToken, got %d: %s", tokRec.Code, tokRec.Body.String())
+	}
+
+	// ---------------------------------------------------------
+	// D. BOLA: Alice attempts to Delete Bob's device
+	// ---------------------------------------------------------
+	delDevReq := httptest.NewRequest("DELETE", "/api/v1/devices/"+devBob.DeviceID, nil)
+	delDevReq.SetPathValue("id", devBob.DeviceID)
+	delDevReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	delDevRec := httptest.NewRecorder()
+	api.DeleteDevice(delDevRec, delDevReq)
+	if delDevRec.Code != http.StatusForbidden {
+		t.Fatalf("BOLA vulnerability! Expected 403 Forbidden for cross-tenant DeleteDevice, got %d: %s", delDevRec.Code, delDevRec.Body.String())
+	}
+
+	// ---------------------------------------------------------
+	// E. Notification Channel Isolation
+	// ---------------------------------------------------------
+	bobChannelPayload := []byte(fmt.Sprintf(`{"tenant_id":"%s","name":"Bob Slack","type":"slack","target_url":"https://hooks.slack.com/services/SECRET_BOB_TOKEN","severity":"CRITICAL"}`, tBob.ID))
+	bobChReq := httptest.NewRequest("POST", "/api/v1/notifications/channels", bytes.NewBuffer(bobChannelPayload))
+	bobChReq.Header.Set("Authorization", "Bearer "+bobToken)
+	bobChRec := httptest.NewRecorder()
+	api.CreateNotificationChannel(bobChRec, bobChReq)
+	if bobChRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for Bob channel, got %d: %s", bobChRec.Code, bobChRec.Body.String())
+	}
+	var bobChRes map[string]interface{}
+	_ = json.Unmarshal(bobChRec.Body.Bytes(), &bobChRes)
+	bobChID := bobChRes["channel"].(map[string]interface{})["id"].(string)
+
+	// Alice tries to list Bob's channels by specifying Bob's tenant_id
+	probeReq := httptest.NewRequest("GET", "/api/v1/notifications/channels?tenant_id="+tBob.ID, nil)
+	probeReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	probeRec := httptest.NewRecorder()
+	api.GetNotificationChannels(probeRec, probeReq)
+	if probeRec.Code != http.StatusForbidden {
+		t.Fatalf("Cross-tenant leak! Expected 403 Forbidden when requesting other tenant's channels, got %d", probeRec.Code)
+	}
+
+	// Alice tries to delete Bob's channel
+	delChReq := httptest.NewRequest("DELETE", "/api/v1/notifications/channels/"+bobChID, nil)
+	delChReq.SetPathValue("id", bobChID)
+	delChReq.Header.Set("Authorization", "Bearer "+aliceToken)
+	delChRec := httptest.NewRecorder()
+	api.DeleteNotificationChannel(delChRec, delChReq)
+	if delChRec.Code != http.StatusForbidden {
+		t.Fatalf("Cross-tenant deletion! Expected 403 Forbidden when deleting other tenant's channel, got %d", delChRec.Code)
+	}
+
+	// ---------------------------------------------------------
+	// F. Real-time SSE Isolation
+	// ---------------------------------------------------------
+	broker := NewSSEBroker()
+	aliceCh := broker.AddClientWithTenant(tAlice.ID, false)
+	bobCh := broker.AddClientWithTenant(tBob.ID, false)
+
+	// Broadcast Bob event
+	broker.BroadcastTenant(tBob.ID, "telemetry", map[string]string{"device": "bob-node"})
+	select {
+	case <-aliceCh:
+		t.Fatalf("SSE Leak! Alice received Bob's telemetry event across workspace boundary")
+	case <-time.After(50 * time.Millisecond):
+		// Expected: Alice did not receive Bob's message
+	}
+
+	select {
+	case msg := <-bobCh:
+		if !strings.Contains(string(msg), "bob-node") {
+			t.Fatalf("Bob expected to receive his telemetry event, got %s", string(msg))
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatalf("Bob failed to receive his own telemetry event")
+	}
+
+	broker.RemoveClient(aliceCh)
+	broker.RemoveClient(bobCh)
+}
+
 

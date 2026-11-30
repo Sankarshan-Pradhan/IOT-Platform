@@ -90,6 +90,7 @@ services:
       TELEMETRY_PRUNE_INTERVAL_SEC: "${TELEMETRY_PRUNE_INTERVAL_SEC:-30}"
     volumes:
       - ./infra/fcm:/etc/fcm:ro
+      - firmware_data:/app/data/firmware
     ports:
       - "8080:8080"
     healthcheck:
@@ -119,6 +120,7 @@ volumes:
   pgdata:
   mosquitto_data:
   redis_data:
+  firmware_data:
 
 
 networks:

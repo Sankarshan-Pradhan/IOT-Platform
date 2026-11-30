@@ -1284,9 +1284,25 @@ func (h *APIHandler) CreateDevice(w http.ResponseWriter, r *http.Request) {
 
 // UpdateDevice handles PATCH /api/v1/devices/{id} and PUT /api/v1/devices/{id}
 func (h *APIHandler) UpdateDevice(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
 	id := r.PathValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "Device ID is required in URL path")
+		return
+	}
+
+	dev, err := h.resolveDevice(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "Device not found")
+		return
+	}
+	if caller.Role != "admin" && !h.userOwnsTenant(caller, dev.TenantID) {
+		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to update this device")
 		return
 	}
 
@@ -1594,6 +1610,24 @@ func (h *APIHandler) GetLatestTelemetry(w http.ResponseWriter, r *http.Request) 
 		"message":   "No telemetry recorded for this device yet",
 		"latest":    nil,
 	})
+}
+
+func isValidUUID(u string) bool {
+	if len(u) != 36 {
+		return false
+	}
+	for i, r := range u {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if r != '-' {
+				return false
+			}
+		} else {
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func generateSecureToken(prefix string) string {
@@ -1925,29 +1959,45 @@ func (h *APIHandler) GetTelemetryHistory(w http.ResponseWriter, r *http.Request)
 
 // RegenerateDeviceToken handles POST /api/v1/devices/{id}/token
 func (h *APIHandler) RegenerateDeviceToken(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
 	id := r.PathValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "Device ID is required in URL path")
 		return
 	}
 
-	newToken := generateSecureToken(id)
+	dev, err := h.resolveDevice(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "Device not found")
+		return
+	}
+	if caller.Role != "admin" && !h.userOwnsTenant(caller, dev.TenantID) {
+		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to modify this device")
+		return
+	}
+
+	newToken := generateSecureToken(dev.DeviceID)
 
 	h.mu.Lock()
-	if dev, exists := h.memDevices[id]; exists {
-		dev.AuthToken = newToken
-		dev.UpdatedAt = time.Now().UTC()
-		h.memDevices[id] = dev
+	if d, exists := h.memDevices[dev.DeviceID]; exists {
+		d.AuthToken = newToken
+		d.UpdatedAt = time.Now().UTC()
+		h.memDevices[dev.DeviceID] = d
 	}
 	h.mu.Unlock()
 
 	if h.isDBReady() {
-		_, _ = h.DB.Exec("UPDATE devices SET auth_token = $1, updated_at = NOW() WHERE device_id = $2 OR id::text = $2", newToken, id)
+		_, _ = h.DB.Exec("UPDATE devices SET auth_token = $1, updated_at = NOW() WHERE device_id = $2 OR id::text = $2", newToken, dev.DeviceID)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":     "success",
-		"device_id":  id,
+		"device_id":  dev.DeviceID,
 		"auth_token": newToken,
 		"message":    "Device security token regenerated successfully",
 	})
@@ -1962,6 +2012,29 @@ func (h *APIHandler) ProcessTelemetry(tenantID, channelID, deviceID string, tele
 
 	if tenantID == "" {
 		tenantID = "a0000000-0000-0000-0000-000000000001"
+	} else if !isValidUUID(tenantID) {
+		if h.isDBReady() {
+			var realID string
+			if err := h.DB.QueryRow("SELECT id::text FROM tenants WHERE slug = $1 LIMIT 1", tenantID).Scan(&realID); err == nil && realID != "" {
+				tenantID = realID
+			} else {
+				tenantID = "a0000000-0000-0000-0000-000000000001"
+			}
+		} else {
+			h.mu.RLock()
+			found := false
+			for tid, t := range h.memTenants {
+				if t.Slug == tenantID {
+					tenantID = tid
+					found = true
+					break
+				}
+			}
+			h.mu.RUnlock()
+			if !found {
+				tenantID = "a0000000-0000-0000-0000-000000000001"
+			}
+		}
 	}
 
 	if telemetryTime.IsZero() {
@@ -2032,7 +2105,7 @@ func (h *APIHandler) ProcessTelemetry(tenantID, channelID, deviceID string, tele
 
 	// Zero-latency real-time SSE broadcast
 	if h.sseBroker != nil {
-		h.sseBroker.Broadcast("telemetry", lt)
+		h.sseBroker.BroadcastTenant(tenantID, "telemetry", lt)
 	}
 
 	// 2. Persist to TimescaleDB if connected
@@ -2172,28 +2245,33 @@ func (h *APIHandler) DeleteDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if caller.Role != "admin" {
-		dev, err := h.resolveDevice(id)
-		if err != nil {
-			writeError(w, http.StatusNotFound, "Device not found")
-			return
-		}
-		if !h.userOwnsTenant(caller, dev.TenantID) {
+	businessDevID := id
+	dev, err := h.resolveDevice(id)
+	if err == nil && dev != nil {
+		businessDevID = dev.DeviceID
+		if caller.Role != "admin" && !h.userOwnsTenant(caller, dev.TenantID) {
 			writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to delete this device")
 			return
 		}
+	} else if caller.Role != "admin" {
+		writeError(w, http.StatusNotFound, "Device not found")
+		return
 	}
 
 	h.mu.Lock()
 	delete(h.memDevices, id)
+	delete(h.memDevices, businessDevID)
 	delete(h.memLatest, id)
+	delete(h.memLatest, businessDevID)
 	delete(h.memHistory, id)
+	delete(h.memHistory, businessDevID)
 	h.mu.Unlock()
 
 	if h.isDBReady() {
-		_, _ = h.DB.Exec("DELETE FROM devices WHERE id::text = $1 OR device_id = $1", id)
-		_, _ = h.DB.Exec("DELETE FROM latest_telemetry WHERE device_id = $1", id)
-		_, _ = h.DB.Exec("DELETE FROM telemetry WHERE device_id = $1", id)
+		_, _ = h.DB.Exec("DELETE FROM devices WHERE id::text = $1 OR device_id = $1 OR device_id = $2", id, businessDevID)
+		_, _ = h.DB.Exec("DELETE FROM latest_telemetry WHERE device_id = $1 OR device_id = $2", id, businessDevID)
+		_, _ = h.DB.Exec("DELETE FROM telemetry WHERE device_id = $1 OR device_id = $2", id, businessDevID)
+		_, _ = h.DB.Exec("DELETE FROM device_commands WHERE device_id = $1 OR device_id = $2", id, businessDevID)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -2465,6 +2543,7 @@ func (h *APIHandler) ProcessCommandAck(deviceID string, payloadData []byte) erro
 	}
 	now := time.Now().UTC()
 
+	var ackTenantID string
 	h.mu.Lock()
 	if cmd, exists := h.memCommands[ack.CommandID]; exists {
 		cmd.Status = "ACKNOWLEDGED"
@@ -2474,10 +2553,14 @@ func (h *APIHandler) ProcessCommandAck(deviceID string, payloadData []byte) erro
 		cmd.Response = ack.Result
 		cmd.AckAt = &now
 		h.memCommands[ack.CommandID] = cmd
+		ackTenantID = cmd.TenantID
 	}
 	h.mu.Unlock()
 
 	if h.isDBReady() && ack.CommandID != "" {
+		if ackTenantID == "" {
+			_ = h.DB.QueryRow("SELECT COALESCE(tenant_id::text, '') FROM device_commands WHERE id = $1", ack.CommandID).Scan(&ackTenantID)
+		}
 		_, _ = h.DB.Exec(`
 			UPDATE device_commands 
 			SET status = $1, response = $2, ack_at = $3
@@ -2485,13 +2568,25 @@ func (h *APIHandler) ProcessCommandAck(deviceID string, payloadData []byte) erro
 		`, ack.Status, ack.Result, now, ack.CommandID)
 	}
 
+	if ackTenantID == "" && ack.DeviceID != "" {
+		h.mu.RLock()
+		if dev, exists := h.memDevices[ack.DeviceID]; exists {
+			ackTenantID = dev.TenantID
+		}
+		h.mu.RUnlock()
+		if ackTenantID == "" && h.isDBReady() {
+			_ = h.DB.QueryRow("SELECT COALESCE(tenant_id::text, '') FROM devices WHERE device_id = $1 OR id::text = $1", ack.DeviceID).Scan(&ackTenantID)
+		}
+	}
+
 	if h.sseBroker != nil {
-		h.sseBroker.Broadcast("command_ack", map[string]interface{}{
+		h.sseBroker.BroadcastTenant(ackTenantID, "command_ack", map[string]interface{}{
 			"command_id": ack.CommandID,
 			"device_id":  ack.DeviceID,
 			"status":     ack.Status,
 			"result":     ack.Result,
 			"ack_at":     now,
+			"tenant_id":  ackTenantID,
 		})
 	}
 
@@ -2541,10 +2636,16 @@ func (h *APIHandler) ProcessDeviceStatus(tenantID, deviceID, status string) erro
 		dev.Status = status
 		dev.UpdatedAt = now
 		h.memDevices[deviceID] = dev
+		if tenantID == "" {
+			tenantID = dev.TenantID
+		}
 	}
 	h.mu.Unlock()
 
 	if h.isDBReady() {
+		if tenantID == "" {
+			_ = h.DB.QueryRow("SELECT COALESCE(tenant_id::text, '') FROM devices WHERE device_id = $1 OR id::text = $1", deviceID).Scan(&tenantID)
+		}
 		_, _ = h.DB.Exec(`
 			UPDATE devices
 			SET status = $1, updated_at = $2
@@ -2553,9 +2654,10 @@ func (h *APIHandler) ProcessDeviceStatus(tenantID, deviceID, status string) erro
 	}
 
 	if h.sseBroker != nil {
-		h.sseBroker.Broadcast("device_status", map[string]interface{}{
+		h.sseBroker.BroadcastTenant(tenantID, "device_status", map[string]interface{}{
 			"device_id":  deviceID,
 			"status":     status,
+			"tenant_id":  tenantID,
 			"updated_at": now.Format(time.RFC3339),
 		})
 	}
@@ -2605,9 +2707,25 @@ func (h *APIHandler) CheckStaleDevices(timeout time.Duration) (int, error) {
 // SendCommand handles POST /api/v1/devices/{id}/commands
 // Publishes downlink actuation commands to MQTT (devices/{id}/commands) and logs the command.
 func (h *APIHandler) SendCommand(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
 	deviceID := r.PathValue("id")
 	if deviceID == "" {
 		writeError(w, http.StatusBadRequest, "Device ID is required in URL path")
+		return
+	}
+
+	dev, err := h.resolveDevice(deviceID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "Device not found")
+		return
+	}
+	if caller.Role != "admin" && !h.userOwnsTenant(caller, dev.TenantID) {
+		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to control this device")
 		return
 	}
 
@@ -2632,18 +2750,13 @@ func (h *APIHandler) SendCommand(w http.ResponseWriter, r *http.Request) {
 
 	cmd := models.DeviceCommand{
 		ID:       cmdID,
-		DeviceID: deviceID,
+		DeviceID: dev.DeviceID,
+		TenantID: dev.TenantID,
 		Action:   req.Action,
 		Payload:  req.Payload,
 		Status:   "SENT",
 		SentAt:   now,
 	}
-
-	h.mu.RLock()
-	if dev, ok := h.memDevices[deviceID]; ok {
-		cmd.TenantID = dev.TenantID
-	}
-	h.mu.RUnlock()
 
 	h.mu.Lock()
 	h.memCommands[cmdID] = cmd
@@ -2666,7 +2779,7 @@ func (h *APIHandler) SendCommand(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if h.mqttPub != nil {
-		if err := h.mqttPub.PublishCommand(deviceID, mqttPayload); err != nil {
+		if err := h.mqttPub.PublishCommand(dev.DeviceID, mqttPayload); err != nil {
 			log.Printf("[MQTT] Notice: Command published locally (%v)", err)
 		}
 	}
@@ -2808,7 +2921,7 @@ func (h *APIHandler) evaluateRules(tenantID, deviceID string, payloadData []byte
 	if len(activeRules) == 0 {
 		h.mu.RLock()
 		for _, r := range h.memRules {
-			if r.Enabled && (r.TenantID == tenantID || r.TenantID == "a0000000-0000-0000-0000-000000000001") {
+			if r.Enabled && r.TenantID == tenantID {
 				activeRules = append(activeRules, r)
 			}
 		}
@@ -2857,7 +2970,7 @@ func (h *APIHandler) evaluateRules(tenantID, deviceID string, payloadData []byte
 				log.Printf("[GUARDRAIL ALARM] [OPEN] Device %s: %s", deviceID, msg)
 
 				if h.sseBroker != nil {
-					h.sseBroker.Broadcast("alarm", newAlarm)
+					h.sseBroker.BroadcastTenant(tenantID, "alarm", newAlarm)
 				}
 
 				// Dispatch automated outbound alert notifications (Slack / Discord / Webhook)
@@ -2885,7 +2998,7 @@ func (h *APIHandler) evaluateRules(tenantID, deviceID string, payloadData []byte
 				log.Printf("[GUARDRAIL ALARM] [RESOLVED] Device %s: %s normalized to %.1f", deviceID, rule.Field, val)
 
 				if h.sseBroker != nil {
-					h.sseBroker.Broadcast("alarm", existing)
+					h.sseBroker.BroadcastTenant(tenantID, "alarm", existing)
 				}
 
 				if h.isDBReady() {
@@ -3001,6 +3114,11 @@ func (h *APIHandler) Register(w http.ResponseWriter, r *http.Request) {
 		`, user.ID, user.Username, user.Name, user.Email, user.Mobile, user.PasswordHash, user.Role, now, now)
 		if err != nil {
 			log.Printf("[DB] Error inserting user: %v", err)
+			h.mu.Lock()
+			delete(h.memUsers, userID)
+			h.mu.Unlock()
+			writeError(w, http.StatusInternalServerError, "Failed to register user in database")
+			return
 		}
 	}
 

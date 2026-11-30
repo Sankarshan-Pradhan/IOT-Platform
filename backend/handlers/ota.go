@@ -175,9 +175,25 @@ func (h *APIHandler) GetFirmwareBinary(w http.ResponseWriter, r *http.Request) {
 // TriggerDeviceOTA handles POST /api/v1/devices/{id}/ota
 // Dispatches an OTA update command to the device via MQTT.
 func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
 	id := r.PathValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "Device ID is required in URL path")
+		return
+	}
+
+	dev, err := h.resolveDevice(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "Device not found")
+		return
+	}
+	if caller.Role != "admin" && !h.userOwnsTenant(caller, dev.TenantID) {
+		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to trigger OTA updates for this device")
 		return
 	}
 
@@ -198,15 +214,24 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 
 	downloadURL := req.FirmwareURL
 	if downloadURL == "" {
-		host := r.Host
-		scheme := "http"
-		if r.TLS != nil {
-			scheme = "https"
-		}
-		if req.Filename != "" {
-			downloadURL = fmt.Sprintf("%s://%s/api/v1/ota/firmware/%s", scheme, host, req.Filename)
+		if pubURL := os.Getenv("PUBLIC_SERVER_URL"); pubURL != "" {
+			pubURL = strings.TrimRight(pubURL, "/")
+			if req.Filename != "" {
+				downloadURL = fmt.Sprintf("%s/api/v1/ota/firmware/%s", pubURL, req.Filename)
+			} else {
+				downloadURL = fmt.Sprintf("%s/api/v1/ota/firmware/esp32_firmware_%s.bin", pubURL, req.Version)
+			}
 		} else {
-			downloadURL = fmt.Sprintf("%s://%s/api/v1/ota/firmware/esp32_firmware_%s.bin", scheme, host, req.Version)
+			host := r.Host
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			if req.Filename != "" {
+				downloadURL = fmt.Sprintf("%s://%s/api/v1/ota/firmware/%s", scheme, host, req.Filename)
+			} else {
+				downloadURL = fmt.Sprintf("%s://%s/api/v1/ota/firmware/esp32_firmware_%s.bin", scheme, host, req.Version)
+			}
 		}
 	}
 
@@ -221,7 +246,8 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 
 	cmd := models.DeviceCommand{
 		ID:        cmdID,
-		DeviceID:  id,
+		DeviceID:  dev.DeviceID,
+		TenantID:  dev.TenantID,
 		Action:    "ota_update",
 		Payload:   payloadBytes,
 		Status:    "PENDING",
@@ -232,21 +258,21 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	h.memCommands[cmdID] = cmd
 	// Pre-update firmware version on device
-	if dev, ok := h.memDevices[id]; ok {
-		dev.FirmwareVersion = fmt.Sprintf("%s (flashing...)", req.Version)
-		dev.UpdatedAt = now
-		h.memDevices[id] = dev
+	if d, ok := h.memDevices[dev.DeviceID]; ok {
+		d.FirmwareVersion = fmt.Sprintf("%s (flashing...)", req.Version)
+		d.UpdatedAt = now
+		h.memDevices[dev.DeviceID] = d
 	}
 	h.mu.Unlock()
 
 	if h.isDBReady() {
 		_, _ = h.DB.Exec(`
-			INSERT INTO device_commands (id, device_id, action, payload, status, response, sent_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7);
-		`, cmd.ID, cmd.DeviceID, cmd.Action, cmd.Payload, cmd.Status, cmd.Response, cmd.SentAt)
+			INSERT INTO device_commands (id, device_id, tenant_id, action, payload, status, response, sent_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8);
+		`, cmd.ID, cmd.DeviceID, cmd.TenantID, cmd.Action, cmd.Payload, cmd.Status, cmd.Response, cmd.SentAt)
 
 		_, _ = h.DB.Exec("UPDATE devices SET firmware_version = $1, updated_at = NOW() WHERE device_id = $2 OR id::text = $2",
-			fmt.Sprintf("%s (flashing...)", req.Version), id)
+			fmt.Sprintf("%s (flashing...)", req.Version), dev.DeviceID)
 	}
 
 	// Dispatch downlink via MQTT
@@ -257,15 +283,16 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 	if pub != nil {
 		mqttPayload, _ := json.Marshal(map[string]interface{}{
 			"command_id": cmdID,
+			"device_id":  dev.DeviceID,
 			"action":     "ota_update",
 			"payload":    payloadMap,
 			"timestamp":  now.Unix(),
 		})
-		_ = pub.PublishCommand(id, mqttPayload)
+		_ = pub.PublishCommand(dev.DeviceID, mqttPayload)
 	}
 
 	if h.sseBroker != nil {
-		h.sseBroker.Broadcast("command_sent", cmd)
+		h.sseBroker.BroadcastTenant(cmd.TenantID, "command_sent", cmd)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{

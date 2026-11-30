@@ -140,7 +140,8 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
   // Real-Time Server-Sent Events (SSE) Stream Subscriber
   useEffect(() => {
     const token = sessionStorage.getItem('iot_jwt_token') || localStorage.getItem('iot_jwt_token');
-    const sseUrl = `${import.meta.env.VITE_API_URL || ''}/api/v1/telemetry/stream${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+    const tenantParam = activeTenant?.id ? `&tenant_id=${encodeURIComponent(activeTenant.id)}` : '';
+    const sseUrl = `${import.meta.env.VITE_API_URL || ''}/api/v1/telemetry/stream?${token ? `token=${encodeURIComponent(token)}` : ''}${tenantParam}`;
     let eventSource = null;
 
     try {
@@ -154,6 +155,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
         try {
           const lt = JSON.parse(e.data);
           if (!lt || !lt.device_id) return;
+          if (activeTenant?.id && lt.tenant_id && lt.tenant_id !== activeTenant.id) return;
 
           setLatestDataMap((prev) => {
             const oldReading = prev[lt.device_id]?.payload;
@@ -201,6 +203,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
         try {
           const alarm = JSON.parse(e.data);
           if (!alarm || !alarm.id) return;
+          if (activeTenant?.id && alarm.tenant_id && alarm.tenant_id !== activeTenant.id) return;
 
           setAlarms((prev) => {
             const exists = prev.some((a) => a.id === alarm.id);
@@ -218,6 +221,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
         try {
           const statusEvent = JSON.parse(e.data);
           if (!statusEvent || !statusEvent.device_id) return;
+          if (activeTenant?.id && statusEvent.tenant_id && statusEvent.tenant_id !== activeTenant.id) return;
           setDevices((prev) =>
             prev.map((d) =>
               d.device_id === statusEvent.device_id || d.id === statusEvent.device_id
@@ -253,7 +257,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
         eventSource.close();
       }
     };
-  }, [limit]);
+  }, [limit, activeTenant?.id]);
 
   // Load User Data
   const loadUserData = useCallback(async () => {
@@ -405,8 +409,9 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
         owner_email: currentUser?.email,
       };
       const created = await createTenant(payload);
-      setTenants((prev) => [...prev, created]);
-      setActiveTenant(created);
+      const newTenant = created.tenant || created;
+      setTenants((prev) => [...prev, newTenant]);
+      setActiveTenant(newTenant);
       setIsAddTenantModalOpen(false);
       await loadUserData();
     } catch (err) {
@@ -553,7 +558,8 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
   const handleCreateRule = async (ruleData) => {
     try {
       const created = await createRule(ruleData);
-      setRules((prev) => [...prev, created]);
+      const newRule = created.rule || created;
+      setRules((prev) => [...prev, newRule]);
       await loadUserData();
     } catch (err) {
       alert(`Could not create rule: ${err.message}`);

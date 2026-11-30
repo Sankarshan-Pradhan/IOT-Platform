@@ -47,7 +47,7 @@
 // 5. Intervals & Reconnect Backoff Configuration
 // ------------------------------------------------------------------------------
 #define PUBLISH_INTERVAL_MS   5000  // 5 seconds publish interval (Days 3-4 requirement)
-#define INITIAL_BACKOFF_MS    1000  // Initial reconnect backoff: 1,000 ms (1s)
+#define INITIAL_BACKOFF_MS    8000  // Initial reconnect backoff: 8,000 ms (8s minimum for DHCP)
 #define MAX_BACKOFF_MS        60000 // Maximum reconnect backoff cap: 60,000 ms (60s)
 
 #endif // CONFIG_H

@@ -33,7 +33,7 @@ Production-ready firmware for the ESP32 microcontroller paired with the DHT22 (A
                                            |
                                            v
                        +---------------------------------------+
-                       |  WiFi Connection (Dual Backoff 1-60s) |
+                       |  WiFi Connection (Dual Backoff 8-60s) |
                        +---------------------------------------+
                                            |
                                            v
@@ -199,3 +199,5 @@ go run firmware/tools/simulate_nodes.go -broker tcp://localhost:1883 -nodes 2
 | `RELAY_PIN` | `26` | ESP32 GPIO for AC/DC power relay |
 | `STATUS_LED_PIN`| `2` | ESP32 GPIO for status beacon LED |
 | `PUBLISH_INTERVAL_MS`| `5000` | Telemetry transmission period (5,000 ms) |
+| `INITIAL_BACKOFF_MS` | `8000` | Initial reconnect backoff in ms (8s minimum for stable DHCP negotiation) |
+| `MAX_BACKOFF_MS` | `60000` | Maximum capped reconnect backoff in ms (60s) |

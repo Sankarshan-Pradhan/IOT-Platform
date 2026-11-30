@@ -14,8 +14,8 @@ Production-grade Arduino/PlatformIO firmware for 1–2 ESP32 nodes connected to 
 - **Pre-Update OTA Flashing**: Wirelessly downloads and flashes `.bin` binaries over Wi-Fi with dual-partition fail-safe fallback.
 - **MQTT Last Will & Testament (LWT)**: Configures retained `"offline"` payload on `devices/<DEVICE_ID>/status`, with retained `"online"` published upon connection.
 - **Dual Reconnect Exponential Backoff**:
-  - **WiFi Backoff**: Exponential backoff from 1s up to 60s (`1s → 2s → 4s → ... → 60s`).
-  - **MQTT Backoff**: Exponential backoff from 1s up to 60s.
+  - **WiFi Backoff**: Exponential backoff from 8s up to 60s (`8s → 16s → 32s → 60s`) providing sufficient time for DHCP handshake negotiation without connection flapping.
+  - **MQTT Backoff**: Exponential backoff from 8s up to 60s.
 - **Non-blocking Loop**: Zero `delay()` in the main loop to guarantee keep-alive packets and prevent watchdog timeouts (WDT).
 - **Status LED Indication**:
   - 2 quick blinks when MQTT connects.

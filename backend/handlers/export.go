@@ -27,7 +27,11 @@ func (h *APIHandler) ExportTelemetry(w http.ResponseWriter, r *http.Request) {
 	}
 
 	device, err := h.resolveDevice(id)
-	if err == nil && caller.Role != "admin" && !h.userOwnsTenant(caller, device.TenantID) {
+	if err != nil {
+		writeError(w, http.StatusNotFound, "Device not found")
+		return
+	}
+	if caller.Role != "admin" && !h.userOwnsTenant(caller, device.TenantID) {
 		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to export telemetry for this device")
 		return
 	}
@@ -67,28 +71,25 @@ func (h *APIHandler) ExportTelemetry(w http.ResponseWriter, r *http.Request) {
 	var records []models.TelemetryRecord
 
 	if h.isDBReady() {
-		device, err := h.resolveDevice(id)
-		if err == nil {
-			query := `
-				SELECT time, tenant_id, device_id, payload, created_at
-				FROM telemetry
-				WHERE tenant_id = $1 AND device_id = $2
-				  AND ($3::timestamptz IS NULL OR time >= $3)
-				  AND ($4::timestamptz IS NULL OR time <= $4)
-				ORDER BY time ASC
-				LIMIT $5;
-			`
-			rows, qErr := h.DB.Query(query, device.TenantID, device.DeviceID, startTime, endTime, limit)
-			if qErr == nil {
-				defer rows.Close()
-				records = make([]models.TelemetryRecord, 0)
-				for rows.Next() {
-					var tr models.TelemetryRecord
-					var payloadBytes []byte
-					if err := rows.Scan(&tr.Time, &tr.TenantID, &tr.DeviceID, &payloadBytes, &tr.CreatedAt); err == nil {
-						tr.Payload = json.RawMessage(payloadBytes)
-						records = append(records, tr)
-					}
+		query := `
+			SELECT time, tenant_id, device_id, payload, created_at
+			FROM telemetry
+			WHERE tenant_id = $1 AND device_id = $2
+			  AND ($3::timestamptz IS NULL OR time >= $3)
+			  AND ($4::timestamptz IS NULL OR time <= $4)
+			ORDER BY time ASC
+			LIMIT $5;
+		`
+		rows, qErr := h.DB.Query(query, device.TenantID, device.DeviceID, startTime, endTime, limit)
+		if qErr == nil {
+			defer rows.Close()
+			records = make([]models.TelemetryRecord, 0)
+			for rows.Next() {
+				var tr models.TelemetryRecord
+				var payloadBytes []byte
+				if err := rows.Scan(&tr.Time, &tr.TenantID, &tr.DeviceID, &payloadBytes, &tr.CreatedAt); err == nil {
+					tr.Payload = json.RawMessage(payloadBytes)
+					records = append(records, tr)
 				}
 			}
 		}
@@ -98,6 +99,9 @@ func (h *APIHandler) ExportTelemetry(w http.ResponseWriter, r *http.Request) {
 	if records == nil {
 		h.mu.RLock()
 		memList := h.memHistory[id]
+		if len(memList) == 0 && device != nil {
+			memList = h.memHistory[device.DeviceID]
+		}
 		if memList == nil {
 			memList = make([]models.TelemetryRecord, 0)
 		}

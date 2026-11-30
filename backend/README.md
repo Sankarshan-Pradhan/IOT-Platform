@@ -1,6 +1,6 @@
 # ⚙️ Go Backend Service & MQTT Ingestion Pipeline
 
-[![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat&logo=go)](https://golang.org)
 [![Database](https://img.shields.io/badge/TimescaleDB-PostgreSQL_16-FDB515?style=flat&logo=postgresql)](https://timescale.com)
 [![MQTT](https://img.shields.io/badge/Paho_MQTT-v1.4.3-660066?style=flat&logo=eclipsemosquitto)](https://github.com/eclipse/paho.mqtt.golang)
 
@@ -88,9 +88,12 @@ All sensitive management, streaming, configuration, and telemetry query endpoint
 - **API Key Authentication**: Static secret for automation scripts and backend-to-backend tooling.
   - Header: `X-API-Key: <ADMIN_API_KEY>` or `Authorization: Bearer <ADMIN_API_KEY>`
   - Query Parameter: `?api_key=<ADMIN_API_KEY>`
-- **Tenant Isolation & Resource Ownership**:
+- **Tenant Isolation & Broken Object Level Authorization (BOLA) Immunity**:
   - Regular users (`role: user`) are strictly restricted to entities in workspaces they own (`owner_id = user.id`).
-  - Calls to list devices, channels, rules, alarms, or query telemetry automatically filter or validate tenant ownership against the caller's authorized workspace list. Attempting to query or modify resources belonging to another tenant returns `403 Forbidden`.
+  - Calls to list devices, channels, rules, alarms, or query telemetry automatically filter or validate tenant ownership against the caller's authorized workspace list.
+  - Device actions (`POST /devices/{id}/commands`, `POST /devices/{id}/ota`, `POST /devices/{id}/token`, `PATCH /devices/{id}`, `DELETE /devices/{id}`, and `GET /devices/{id}/telemetry/export`) strictly enforce `userOwnsTenant` checks before proceeding. Cross-tenant access attempts return `403 Forbidden`.
+  - **Tenant-Scoped SSE Streaming**: Real-time Server-Sent Events broker uses `BroadcastTenant(tenantID, ...)` and client-isolated channels to ensure users only receive live telemetry, alarms, and status signals for their owned workspace.
+  - **Cascaded Device Deletions**: Deleting a device safely cascades across `devices`, `telemetry`, `latest_telemetry`, and `device_commands`.
   - Platform administrators (`role: admin`) retain supervisory oversight across all workspaces.
 - **Default Dev Credentials**:
   - Username: `admin` | Password: `admin123` (configurable via `ADMIN_USERNAME` / `ADMIN_PASSWORD`)
@@ -872,7 +875,7 @@ go run firmware/tools/simulate_nodes.go -broker tcp://localhost:1883 -nodes 2
 
 ## 🧪 Unit Testing & CI Pipeline
 
-The backend includes comprehensive Go unit tests covering API handlers, in-memory CRUD operations, tenant cascading deletions, and MQTT payload parsing.
+The backend includes 21 comprehensive Go unit test suites covering API handlers, in-memory CRUD operations, tenant cascading deletions, BOLA immunity (`TestMultiTenantSecurityAndBOLAIsolation`), SSE tenant isolation, and MQTT payload parsing.
 
 Run all tests:
 ```bash

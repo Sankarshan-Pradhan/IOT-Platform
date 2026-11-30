@@ -237,7 +237,7 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 
     Serial.printf("[COMMAND] Received on %s: %s\n", topic, payloadStr);
 
-    StaticJsonDocument<384> doc;
+    JsonDocument doc;
     DeserializationError error = deserializeJson(doc, payloadStr);
     if (error) {
         Serial.printf("[COMMAND] JSON Parse failed: %s\n", error.c_str());
@@ -274,7 +274,7 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
         snprintf(resultMsg, sizeof(resultMsg), "Rebooting node in 500ms");
         Serial.printf("[ACTUATION] %s\n", resultMsg);
         // Dispatch ACK before rebooting
-        StaticJsonDocument<256> ackDoc;
+        JsonDocument ackDoc;
         ackDoc["command_id"] = cmdId;
         ackDoc["device_id"]  = DEVICE_ID;
         ackDoc["status"]     = "ACKNOWLEDGED";
@@ -296,7 +296,7 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
             Serial.printf("[OTA] %s\n", resultMsg);
 
             // Dispatch pre-flash acknowledgment so UI receives confirmation
-            StaticJsonDocument<256> preAck;
+            JsonDocument preAck;
             preAck["command_id"] = cmdId;
             preAck["device_id"]  = DEVICE_ID;
             preAck["status"]     = "IN_PROGRESS";
@@ -335,7 +335,7 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     }
 
     // Publish command acknowledgment
-    StaticJsonDocument<256> ackDoc;
+    JsonDocument ackDoc;
     ackDoc["command_id"] = cmdId;
     ackDoc["device_id"]  = DEVICE_ID;
     ackDoc["status"]     = success ? "ACKNOWLEDGED" : "FAILED";

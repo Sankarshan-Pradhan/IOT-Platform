@@ -207,6 +207,19 @@ Integrated in [`TelemetryChart.jsx`](src/components/TelemetryChart.jsx):
 
 ---
 
+### 21. Tenant-Scoped SSE Streaming & Security Isolation
+- **Workspace-Scoped EventSource**: The real-time SSE stream (`/api/v1/telemetry/stream?token=...&tenant_id=...`) dynamically reconnects whenever the operator switches workspaces.
+- **Client-Side Tenant Guarding**: Telemetry, alarm, and device status listeners strictly verify `event.tenant_id === activeTenant.id` before mutating React state, preventing cross-tenant data bleed.
+- **Reliable State Unboxing**: Correctly unpacks API response envelopes for workspace creation (`created.tenant || created`) and rule creation (`created.rule || created`), ensuring IDs and state updates remain fully synchronized.
+
+---
+
+### 22. Per-Device Security Tokens & Dynamic Rotation
+- **1-Click Token Copy**: Easily copy the cryptographically secure per-device authentication token from the Device Control Panel to configure edge hardware.
+- **On-Demand Token Rotation**: Rotate device credentials with `POST /api/v1/devices/{id}/token` directly from the UI without modifying existing historical telemetry or database relationships.
+
+---
+
 ## 📁 Project Directory Layout
 
 ```

@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -49,7 +50,7 @@ func (h *APIHandler) DispatchAlarmNotification(alarm models.Alarm) {
 			rows, err := h.DB.Query(`
 				SELECT id, tenant_id, name, type, target_url, severity, enabled, created_at, updated_at
 				FROM notification_channels
-				WHERE enabled = TRUE AND (tenant_id = $1 OR tenant_id = '' OR tenant_id = 'a0000000-0000-0000-0000-000000000001');
+				WHERE enabled = TRUE AND (tenant_id = $1 OR tenant_id = '');
 			`, alarm.TenantID)
 			if err == nil {
 				defer rows.Close()
@@ -67,7 +68,7 @@ func (h *APIHandler) DispatchAlarmNotification(alarm models.Alarm) {
 		if len(channels) == 0 {
 			h.mu.RLock()
 			for _, ch := range h.memNotificationChannels {
-				if ch.Enabled && (ch.TenantID == alarm.TenantID || ch.TenantID == "" || ch.TenantID == "a0000000-0000-0000-0000-000000000001") {
+				if ch.Enabled && (ch.TenantID == alarm.TenantID || ch.TenantID == "") {
 					if ch.Severity == "ALL" || strings.EqualFold(ch.Severity, alarm.Severity) {
 						channels = append(channels, ch)
 					}
@@ -137,15 +138,62 @@ func (h *APIHandler) DispatchAlarmNotification(alarm models.Alarm) {
 
 // GetNotificationChannels handles GET /api/v1/notifications/channels
 func (h *APIHandler) GetNotificationChannels(w http.ResponseWriter, r *http.Request) {
-	tenantID := r.URL.Query().Get("tenant_id")
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
+	tenantID := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	userTenantIDs := h.getUserTenantIDs(caller)
+	userTenantMap := make(map[string]bool)
+	for _, id := range userTenantIDs {
+		userTenantMap[id] = true
+	}
+
+	if caller.Role != "admin" {
+		if tenantID != "" {
+			if !userTenantMap[tenantID] {
+				writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to view this workspace's notification channels")
+				return
+			}
+		} else if len(userTenantIDs) == 0 {
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"count":    0,
+				"channels": []NotificationChannel{},
+			})
+			return
+		}
+	}
 
 	if h.isDBReady() {
-		rows, err := h.DB.Query(`
-			SELECT id, tenant_id, name, type, target_url, severity, enabled, created_at, updated_at
-			FROM notification_channels
-			WHERE ($1 = '' OR tenant_id = $1 OR tenant_id = '')
-			ORDER BY created_at DESC;
-		`, tenantID)
+		var rows *sql.Rows
+		var err error
+		if caller.Role == "admin" {
+			rows, err = h.DB.Query(`
+				SELECT id, tenant_id, name, type, target_url, severity, enabled, created_at, updated_at
+				FROM notification_channels
+				WHERE ($1 = '' OR tenant_id = $1)
+				ORDER BY created_at DESC;
+			`, tenantID)
+		} else if tenantID != "" {
+			rows, err = h.DB.Query(`
+				SELECT id, tenant_id, name, type, target_url, severity, enabled, created_at, updated_at
+				FROM notification_channels
+				WHERE tenant_id = $1
+				ORDER BY created_at DESC;
+			`, tenantID)
+		} else {
+			rows, err = h.DB.Query(`
+				SELECT id, tenant_id, name, type, target_url, severity, enabled, created_at, updated_at
+				FROM notification_channels
+				WHERE tenant_id IN (
+					SELECT id::text FROM tenants WHERE owner_id = $1 OR owner_id = $2 OR (owner_email != '' AND owner_email = $3)
+				)
+				ORDER BY created_at DESC;
+			`, caller.UserID, caller.Username, caller.Email)
+		}
+
 		if err == nil {
 			defer rows.Close()
 			list := make([]NotificationChannel, 0)
@@ -167,7 +215,10 @@ func (h *APIHandler) GetNotificationChannels(w http.ResponseWriter, r *http.Requ
 	defer h.mu.RUnlock()
 	list := make([]NotificationChannel, 0)
 	for _, ch := range h.memNotificationChannels {
-		if tenantID == "" || ch.TenantID == tenantID || ch.TenantID == "" {
+		if caller.Role != "admin" && !userTenantMap[ch.TenantID] {
+			continue
+		}
+		if tenantID == "" || ch.TenantID == tenantID {
 			list = append(list, ch)
 		}
 	}
@@ -180,6 +231,12 @@ func (h *APIHandler) GetNotificationChannels(w http.ResponseWriter, r *http.Requ
 
 // CreateNotificationChannel handles POST /api/v1/notifications/channels
 func (h *APIHandler) CreateNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
 	var ch NotificationChannel
 	if err := json.NewDecoder(r.Body).Decode(&ch); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -192,6 +249,13 @@ func (h *APIHandler) CreateNotificationChannel(w http.ResponseWriter, r *http.Re
 	}
 	if strings.TrimSpace(ch.TargetURL) == "" {
 		writeError(w, http.StatusBadRequest, "'target_url' is required")
+		return
+	}
+	if ch.TenantID == "" {
+		ch.TenantID = "a0000000-0000-0000-0000-000000000001"
+	}
+	if caller.Role != "admin" && !h.userOwnsTenant(caller, ch.TenantID) {
+		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to create notification channels in this workspace")
 		return
 	}
 	if ch.Type == "" {
@@ -227,10 +291,34 @@ func (h *APIHandler) CreateNotificationChannel(w http.ResponseWriter, r *http.Re
 
 // DeleteNotificationChannel handles DELETE /api/v1/notifications/channels/{id}
 func (h *APIHandler) DeleteNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
 	id := r.PathValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "Channel ID required")
 		return
+	}
+
+	if caller.Role != "admin" {
+		var chTenantID string
+		if h.isDBReady() {
+			_ = h.DB.QueryRow("SELECT tenant_id FROM notification_channels WHERE id = $1", id).Scan(&chTenantID)
+		}
+		if chTenantID == "" {
+			h.mu.RLock()
+			if ch, ok := h.memNotificationChannels[id]; ok {
+				chTenantID = ch.TenantID
+			}
+			h.mu.RUnlock()
+		}
+		if chTenantID != "" && !h.userOwnsTenant(caller, chTenantID) {
+			writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to delete this notification channel")
+			return
+		}
 	}
 
 	h.mu.Lock()
@@ -249,6 +337,12 @@ func (h *APIHandler) DeleteNotificationChannel(w http.ResponseWriter, r *http.Re
 
 // TestNotificationChannel handles POST /api/v1/notifications/test
 func (h *APIHandler) TestNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
 	bodyBytes, _ := io.ReadAll(r.Body)
 	var req struct {
 		TargetURL string `json:"target_url"`
@@ -256,7 +350,7 @@ func (h *APIHandler) TestNotificationChannel(w http.ResponseWriter, r *http.Requ
 	}
 	_ = json.Unmarshal(bodyBytes, &req)
 
-	if req.TargetURL == "" {
+	if strings.TrimSpace(req.TargetURL) == "" {
 		writeError(w, http.StatusBadRequest, "Target URL is required")
 		return
 	}
@@ -274,25 +368,53 @@ func (h *APIHandler) TestNotificationChannel(w http.ResponseWriter, r *http.Requ
 		TriggeredAt:  time.Now().UTC(),
 	}
 
-	// Dispatch synchronously for testing
-	dummyChan := NotificationChannel{
-		ID:        "nc-test",
-		Name:      "Test Channel",
-		Type:      req.Type,
-		TargetURL: req.TargetURL,
-		Severity:  "ALL",
-		Enabled:   true,
+	var payloadBytes []byte
+	switch req.Type {
+	case "discord":
+		discordPayload := map[string]interface{}{
+			"username": "IoT Platform Guardrail Bot",
+			"content":  fmt.Sprintf("🚨 **[CRITICAL ALARM TEST]** Device `%s`: %s\n> Rule: **%s** | Value: `%.1f` (Threshold: `%.1f`)", testAlarm.DeviceID, testAlarm.Message, testAlarm.RuleName, testAlarm.TriggerValue, testAlarm.Threshold),
+		}
+		payloadBytes, _ = json.Marshal(discordPayload)
+	case "slack":
+		slackPayload := map[string]interface{}{
+			"text": fmt.Sprintf("🚨 *[CRITICAL ALARM TEST]* Device `%s`: %s (Rule: *%s*)", testAlarm.DeviceID, testAlarm.Message, testAlarm.RuleName),
+		}
+		payloadBytes, _ = json.Marshal(slackPayload)
+	default:
+		webhookPayload := map[string]interface{}{
+			"event":     "alarm.test",
+			"severity":  testAlarm.Severity,
+			"device_id": testAlarm.DeviceID,
+			"rule_name": testAlarm.RuleName,
+			"message":   testAlarm.Message,
+			"value":     testAlarm.TriggerValue,
+			"threshold": testAlarm.Threshold,
+			"timestamp": testAlarm.TriggeredAt,
+		}
+		payloadBytes, _ = json.Marshal(webhookPayload)
 	}
 
-	h.mu.Lock()
-	h.memNotificationChannels["nc-test"] = dummyChan
-	h.mu.Unlock()
+	client := &http.Client{Timeout: 5 * time.Second}
+	httpReq, err := http.NewRequest("POST", req.TargetURL, bytes.NewBuffer(payloadBytes))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid target URL: "+err.Error())
+		return
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("User-Agent", "IoT-Platform-Alert-Dispatcher/1.0")
 
-	h.DispatchAlarmNotification(testAlarm)
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, fmt.Sprintf("Failed delivering test alert to %s: %v", req.TargetURL, err))
+		return
+	}
+	defer resp.Body.Close()
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":  "success",
-		"message": "Test notification dispatched to " + req.TargetURL,
+		"status":      "success",
+		"message":     fmt.Sprintf("Test notification successfully delivered to %s (HTTP %d)", req.TargetURL, resp.StatusCode),
+		"http_status": resp.StatusCode,
 	})
 }
 
@@ -346,7 +468,7 @@ func (h *APIHandler) DispatchFCMPushNotification(alarm models.Alarm) {
 
 		// Broadcast SSE push event so connected dashboards show real-time operator phone push pulse
 		if h.sseBroker != nil {
-			h.sseBroker.Broadcast("fcm_push", map[string]interface{}{
+			h.sseBroker.BroadcastTenant(alarm.TenantID, "fcm_push", map[string]interface{}{
 				"title":          pushTitle,
 				"body":           pushBody,
 				"device_id":      alarm.DeviceID,

@@ -36,6 +36,8 @@ The root [`docker-compose.yml`](../docker-compose.yml) enforces explicit healthc
 - **`iot_backend`** depends on:
   - `postgres: condition: service_healthy` (via `pg_isready`)
   - `mosquitto: condition: service_started`
+  - `redis: condition: service_started`
+  - Mounts persistent volume `firmware_data:/app/data/firmware` to preserve uploaded OTA firmware binaries.
 - **`iot_frontend`** depends on:
   - `backend: condition: service_healthy` (via HTTP `/health` probe)
 - **Zero-Downtime Reconnection**: In addition to Docker Compose startup order, the Go backend runs an independent background retry worker every 5s to auto-reconnect if Mosquitto or TimescaleDB ever restart independently.

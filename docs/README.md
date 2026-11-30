@@ -30,7 +30,7 @@ Comprehensive architecture specifications, hardware wiring diagrams, database sc
    - Downlink device command actuation (`POST /api/v1/devices/{id}/commands`) and OTA binary server.
    - Paho MQTT subscriber & publisher with zero-drop auto-reconnect worker.
    - Resilient in-memory fallback cache maintaining parity when TimescaleDB is offline.
-   - 20-test unit test suite (`go test -v ./backend/...`) and GitHub Actions CI workflow.
+   - 21-test unit test suite (`go test -v ./backend/...`) validating BOLA immunity, multi-tenant SSE scoping, and GitHub Actions CI workflow.
 
 4. **[Frontend Dashboard & Edge Management UI](../frontend/README.md)**
    - Dedicated initial Login & Registration gate portal (`AuthScreen.jsx`).

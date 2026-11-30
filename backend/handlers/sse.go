@@ -4,29 +4,45 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
 
+type sseSubscriber struct {
+	ch       chan []byte
+	tenantID string
+	isAdmin  bool
+}
+
 // SSEBroker manages real-time Server-Sent Event client subscriptions
 type SSEBroker struct {
-	clients map[chan []byte]bool
+	clients map[chan []byte]*sseSubscriber
 	mu      sync.RWMutex
 }
 
 // NewSSEBroker initializes a new SSE event broker
 func NewSSEBroker() *SSEBroker {
 	return &SSEBroker{
-		clients: make(map[chan []byte]bool),
+		clients: make(map[chan []byte]*sseSubscriber),
 	}
 }
 
-// AddClient registers a new subscriber channel
+// AddClient registers a new subscriber channel with admin access (backward compatible)
 func (b *SSEBroker) AddClient() chan []byte {
+	return b.AddClientWithTenant("", true)
+}
+
+// AddClientWithTenant registers a new subscriber channel with optional tenant isolation
+func (b *SSEBroker) AddClientWithTenant(tenantID string, isAdmin bool) chan []byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ch := make(chan []byte, 64)
-	b.clients[ch] = true
+	b.clients[ch] = &sseSubscriber{
+		ch:       ch,
+		tenantID: strings.TrimSpace(tenantID),
+		isAdmin:  isAdmin,
+	}
 	return ch
 }
 
@@ -40,8 +56,8 @@ func (b *SSEBroker) RemoveClient(ch chan []byte) {
 	}
 }
 
-// Broadcast dispatches an SSE event formatted message to all active clients
-func (b *SSEBroker) Broadcast(eventType string, data interface{}) {
+// BroadcastTenant dispatches an SSE event formatted message to authorized clients
+func (b *SSEBroker) BroadcastTenant(tenantID, eventType string, data interface{}) {
 	payload, err := json.Marshal(data)
 	if err != nil {
 		return
@@ -50,13 +66,20 @@ func (b *SSEBroker) Broadcast(eventType string, data interface{}) {
 
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	for ch := range b.clients {
-		select {
-		case ch <- msg:
-		default:
-			// Buffer full, skip to prevent blocking
+	for ch, sub := range b.clients {
+		if tenantID == "" || sub.isAdmin || sub.tenantID == "" || sub.tenantID == tenantID {
+			select {
+			case ch <- msg:
+			default:
+				// Buffer full, skip to prevent blocking
+			}
 		}
 	}
+}
+
+// Broadcast dispatches an SSE event formatted message to all active clients (kept for backward compatibility)
+func (b *SSEBroker) Broadcast(eventType string, data interface{}) {
+	b.BroadcastTenant("", eventType, data)
 }
 
 // StreamTelemetry handles GET /api/v1/telemetry/stream
@@ -79,7 +102,16 @@ func (h *APIHandler) StreamTelemetry(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
-	clientCh := h.sseBroker.AddClient()
+	requestedTenant := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	if requestedTenant == "" {
+		requestedTenant = caller.TenantID
+	}
+	if caller.Role != "admin" && requestedTenant != "" && !h.userOwnsTenant(caller, requestedTenant) {
+		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to subscribe to this workspace stream")
+		return
+	}
+
+	clientCh := h.sseBroker.AddClientWithTenant(requestedTenant, caller.Role == "admin")
 	defer h.sseBroker.RemoveClient(clientCh)
 
 	// Send initial connection handshake
