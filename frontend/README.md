@@ -46,7 +46,7 @@ An enterprise-grade, responsive IoT edge management portal and real-time telemet
   - **Email Address** (e.g. `jane@example.com`)
   - **User ID / Username** (unique identifier)
   - **Password** and **Confirm Password**
-- **Automated Workspace Provisioning**: On registration, the backend automatically seeds an initial personal workspace (e.g., `"<Name>'s Workspace"`) and logs the user straight into their dashboard.
+- **Explicit Workspace Onboarding**: Upon first login, new accounts are greeted by the **Step 1: Workspace Setup** card (`TenantsView.jsx`) to name and launch their first isolated workspace before registering devices.
 
 ---
 
@@ -87,7 +87,7 @@ The left navigation sidebar presents a clean, logical management flow matching e
 ### 5. Clients & Edge Device Management
 - Sensor node registry with `online` / `offline` indicators.
 - Quick navigation from device cards directly to the Live Dashboard.
-- Modal to register new hardware nodes (`AddDeviceModal.jsx`).
+- 3-tab device modal (`AddDeviceModal.jsx`) supporting **Existing** channel assignment, **Register New** (with one-time `dev_tok_...` & `<tenant>:<device>` MQTT credential copy cards), and **Claim Token** generation (`prov_...` single-use or batch tokens).
 
 ---
 

@@ -29,6 +29,9 @@ services:
     image: iot_mosquitto:latest
     container_name: iot_mosquitto
     restart: unless-stopped
+    environment:
+      MQTT_ADMIN_PASSWORD: "${MQTT_PASSWORD:-iot_mqtt_admin_2026}"
+      ALLOW_ANONYMOUS_MQTT: "${ALLOW_ANONYMOUS_MQTT:-false}"
     ports:
       - "${MQTT_PORT:-1883}:1883"
       - "${MQTT_WS_PORT:-9001}:9001"
@@ -77,6 +80,10 @@ services:
       MQTT_PORT: "1883"
       MQTT_BROKER_URL: "tcp://mosquitto:1883"
       MQTT_CLIENT_ID: "iot-backend-service"
+      MQTT_USERNAME: "${MQTT_USERNAME:-admin}"
+      MQTT_PASSWORD: "${MQTT_PASSWORD:-iot_mqtt_admin_2026}"
+      MQTT_DYNSEC_ENABLED: "${MQTT_DYNSEC_ENABLED:-true}"
+      ALLOW_AUTO_PROVISION: "${ALLOW_AUTO_PROVISION:-false}"
       ADMIN_API_KEY: "${ADMIN_API_KEY:-iot_admin_secret_key_2026}"
       ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-admin123}"

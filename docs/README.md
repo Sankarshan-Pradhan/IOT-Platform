@@ -30,7 +30,7 @@ Comprehensive architecture specifications, hardware wiring diagrams, database sc
    - Downlink device command actuation (`POST /api/v1/devices/{id}/commands`) and OTA binary server.
    - Paho MQTT subscriber & publisher with zero-drop auto-reconnect worker.
    - Resilient in-memory fallback cache maintaining parity when TimescaleDB is offline.
-   - 21-test unit test suite (`go test -v ./backend/...`) validating BOLA immunity, multi-tenant SSE scoping, and GitHub Actions CI workflow.
+   - 50 Go unit tests (`go test -count=1 ./backend/...`) validating provisioning, BOLA immunity across devices/rules/alarms/FCM/channels, multi-tenant SSE scoping, and Mosquitto Dynamic Security.
 
 4. **[Frontend Dashboard & Edge Management UI](../frontend/README.md)**
    - Dedicated initial Login & Registration gate portal (`AuthScreen.jsx`).
@@ -127,6 +127,6 @@ Comprehensive architecture specifications, hardware wiring diagrams, database sc
 2. **Strict Workspace Scoping & Tenant Isolation**: Non-admin operators are strictly isolated to workspaces they own (`owner_id = user.id`). Querying or mutating devices, channels, rules, alarms, or telemetry outside the caller's workspaces is rejected with `403 Forbidden`.
 3. **Protected SSE Streaming**: Server-Sent Events broker validates JWT tokens passed via query parameter (`?token=`), ensuring unauthorized clients cannot listen to live telemetry, status changes, or alarm broadcasts.
 4. **Workspace & Device Deletion Guards**: Non-admin users are blocked from deleting default or system workspaces (`default-org` / `a0000000-0000-0000-0000-000000000001`) or workspaces owned by other accounts. Platform-wide device wipes (`POST /api/v1/devices/reset`) are restricted strictly to administrators.
-5. **Per-Device Auth Tokens**: Devices can be provisioned with unique edge security tokens (`tok_<id>_<hex>`) with one-click token rotation in the UI.
+5. **Per-Device Auth Tokens & Dynamic Security**: Devices provision via zero-touch claim tokens (`prov_...` with MAC `hardware_id` binding) or direct registration (`dev_tok_...`, SHA-256 hashed in `auth_token_hash`). The Go backend automatically provisions scoped Mosquitto Dynamic Security credentials (`<tenant_id>:<device_id>`) and topic ACLs (`tenants/<tenant_id>/devices/<device_id>/...`).
 6. **Guardrail Safety Policies**: Dynamic threshold rules evaluate incoming sensor metrics during ingestion and automatically dispatch outbound webhook alerts (Slack, Discord, Webhook) on critical violations.
 7. **Authoritative Backend**: When a device, channel, or workspace is deleted, the backend database and in-memory caches synchronize immediately, ensuring the dashboard reflects the authoritative state of the hardware.

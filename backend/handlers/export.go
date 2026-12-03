@@ -26,13 +26,10 @@ func (h *APIHandler) ExportTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	device, err := h.resolveDevice(id)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "Device not found")
-		return
-	}
-	if caller.Role != "admin" && !h.userOwnsTenant(caller, device.TenantID) {
-		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to export telemetry for this device")
+	tenantHint := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	device, code, msg := h.resolveDeviceForCaller(caller, tenantHint, id)
+	if code != http.StatusOK {
+		writeError(w, code, msg)
 		return
 	}
 
@@ -98,10 +95,7 @@ func (h *APIHandler) ExportTelemetry(w http.ResponseWriter, r *http.Request) {
 	// Fallback to in-memory records if DB offline or empty
 	if records == nil {
 		h.mu.RLock()
-		memList := h.memHistory[id]
-		if len(memList) == 0 && device != nil {
-			memList = h.memHistory[device.DeviceID]
-		}
+		memList := h.memHistory[deviceKey(device.TenantID, device.DeviceID)]
 		if memList == nil {
 			memList = make([]models.TelemetryRecord, 0)
 		}

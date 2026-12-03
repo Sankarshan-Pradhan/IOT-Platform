@@ -12,27 +12,34 @@
 #define WIFI_PASSWORD         "YOUR_WIFI_PASSWORD"
 
 // ------------------------------------------------------------------------------
-// 2. MQTT Broker Settings
+// 2. MQTT Broker & Backend API Settings
 // ------------------------------------------------------------------------------
-// Host running Mosquitto (use your local LAN IP e.g. 192.168.1.15; do NOT use localhost on ESP32)
+// Host running Mosquitto & Go Backend (use your local LAN IP e.g. 192.168.1.15; do NOT use localhost on ESP32)
 #define MQTT_BROKER           "192.168.1.100"
 #define MQTT_PORT             1883
+#define BACKEND_HOST          MQTT_BROKER
+#define BACKEND_PORT          8080
 
 // Credentials (leave empty if mosquitto.conf permits anonymous access)
 #define MQTT_USER             ""
 #define MQTT_PASSWORD         ""
 
 // ------------------------------------------------------------------------------
-// 3. Device Identification
-// Note: When setting up 2 boards:
-//       Board 1 -> "esp32-dht22-01"
-//       Board 2 -> "esp32-dht22-02"
+// 3. Device Identification & Provisioning
+// Option A (Recommended - Zero-Touch Claim):
+//   Leave DEVICE_AUTH_TOKEN empty and set CLAIM_TOKEN from Dashboard -> Add Device -> Claim Token.
+//   On first boot, ESP32 claims its permanent device_id, tenant_id, and auth_token into NVS flash.
+// Option B (Manual Pre-Registration):
+//   Register the device in the dashboard and paste DEVICE_ID, TENANT_ID, and DEVICE_AUTH_TOKEN below.
 // ------------------------------------------------------------------------------
+#define CLAIM_TOKEN           ""
+#define DEVICE_AUTH_TOKEN     ""
+#define SETUP_AP_PASSWORD     "iot-setup-2026" // WPA2 passphrase (>= 8 chars) for IoT-Setup-XXXX captive portal AP
 #define DEVICE_ID             "esp32-dht22-01"
 #define TENANT_ID             "a0000000-0000-0000-0000-000000000001"
+#define FIRMWARE_VERSION      "v1.0.0"
 
-// Topic structure: <MQTT_TOPIC_PREFIX>/<DEVICE_ID>/telemetry
-// Example: devices/esp32-dht22-01/telemetry
+// Legacy fallback prefix (tenant-scoped topics are used automatically when TENANT_ID is set)
 #define MQTT_TOPIC_PREFIX     "devices"
 
 // ------------------------------------------------------------------------------
@@ -42,6 +49,7 @@
 #define DHT_TYPE              DHT22 // DHT22 / AM2302
 #define STATUS_LED_PIN        2     // Built-in status LED on ESP32 DevKit (GPIO 2)
 #define RELAY_PIN             26    // AC/DC Relay Module IN (GPIO 26, Active HIGH)
+#define FACTORY_RESET_PIN     0     // Hold BOOT button (GPIO 0) for 3s to clear NVS & reopen setup AP
 
 // ------------------------------------------------------------------------------
 // 5. Intervals & Reconnect Backoff Configuration

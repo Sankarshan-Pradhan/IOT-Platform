@@ -170,7 +170,7 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
     <div className="min-h-screen bg-slate-50 flex text-slate-900 antialiased selection:bg-amber-500/20 selection:text-amber-800">
       
       {/* 1. Left Sidebar Navigation for Admin */}
-      <aside className={`fixed inset-y-0 left-0 z-50 w-64 sm:w-72 bg-white border-r border-slate-200 flex flex-col h-screen select-none transform md:relative md:translate-x-0 ${
+      <aside className={`fixed inset-y-0 left-0 z-50 w-64 sm:w-72 bg-white border-r border-slate-200 flex flex-col h-screen select-none transform transition-transform duration-200 md:sticky md:top-0 md:translate-x-0 flex-shrink-0 ${
         isSidebarOpenMobile ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
       }`}>
         
@@ -238,40 +238,42 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
       {/* 2. Main Admin Layout */}
       <div className="flex-1 flex flex-col min-w-0 min-h-screen">
         
-        {/* Top Header Bar — Static, Stable Height (No 5-sec Polling, No Degree Celsius) */}
-        <header className="border-b border-slate-200 bg-white sticky top-0 z-30 px-4 sm:px-6 h-16 flex items-center">
-          <div className="max-w-7xl mx-auto w-full flex items-center justify-between gap-3">
+        {/* Top Header Bar — Responsive, Non-Overlapping Layout */}
+        <header className="border-b border-slate-200 bg-white/95 backdrop-blur-md sticky top-0 z-30 px-4 sm:px-6 py-3">
+          <div className="max-w-7xl mx-auto w-full flex flex-col xl:flex-row xl:items-center justify-between gap-3">
             
-            <div className="flex items-center gap-3">
+            <div className="flex items-start sm:items-center gap-3 min-w-0">
               <button
+                type="button"
                 onClick={() => setIsSidebarOpenMobile(!isSidebarOpenMobile)}
-                className="p-2 text-slate-500 hover:text-slate-900 md:hidden border border-slate-200 rounded-lg bg-white"
+                className="p-2 text-slate-500 hover:text-slate-900 md:hidden border border-slate-200 rounded-lg bg-white flex-shrink-0"
+                aria-label="Toggle navigation menu"
               >
                 <Menu className="w-5 h-5" />
               </button>
               
-              <div>
-                <div className="flex items-center gap-2">
-                  <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-900">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-900 leading-tight">
                     Administrator Mission Control
                   </h1>
-                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
+                  <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 flex-shrink-0">
                     Admin
                   </span>
                 </div>
-                <p className="text-xs text-slate-500 hidden sm:block">
+                <p className="text-xs text-slate-500 mt-0.5 leading-snug">
                   Global user governance and platform access administration
                 </p>
               </div>
             </div>
 
-            {/* Status indicators & Sign out (Fixed-height controls, zero layout shifting) */}
-            <div className="flex items-center gap-2 sm:gap-2.5 flex-shrink-0">
+            {/* Status indicators & Sign out (Wraps cleanly without overlapping title/subtitle) */}
+            <div className="flex flex-wrap items-center gap-2">
               
               {/* Backend status indicator */}
-              <div className="h-8 px-2.5 rounded-lg bg-slate-100 border border-slate-200 text-xs font-medium inline-flex items-center gap-1.5 flex-shrink-0">
-                <Server className="w-3.5 h-3.5 text-slate-500" />
-                <span className="hidden sm:inline text-slate-500">API:</span>
+              <div className="h-8 px-2.5 rounded-lg bg-slate-100 border border-slate-200 text-xs font-medium inline-flex items-center gap-1.5">
+                <Server className="w-3.5 h-3.5 text-slate-500 flex-shrink-0" />
+                <span className="text-slate-500">API:</span>
                 <span className={`flex items-center gap-1 font-semibold ${isBackendOk ? 'text-emerald-600' : 'text-rose-600'}`}>
                   <span className={`w-1.5 h-1.5 rounded-full ${isBackendOk ? 'bg-emerald-500' : 'bg-rose-500'}`} />
                   {isBackendOk ? 'Online' : 'Offline'}
@@ -279,9 +281,9 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
               </div>
 
               {/* Database status indicator */}
-              <div className="h-8 px-2.5 rounded-lg bg-slate-100 border border-slate-200 text-xs font-medium inline-flex items-center gap-1.5 flex-shrink-0">
-                <Database className="w-3.5 h-3.5 text-slate-500" />
-                <span className="hidden sm:inline text-slate-500">DB:</span>
+              <div className="h-8 px-2.5 rounded-lg bg-slate-100 border border-slate-200 text-xs font-medium inline-flex items-center gap-1.5">
+                <Database className="w-3.5 h-3.5 text-slate-500 flex-shrink-0" />
+                <span className="text-slate-500">DB:</span>
                 <span className={`flex items-center gap-1 font-semibold ${isDbOk ? 'text-emerald-600' : 'text-amber-600'}`}>
                   <span className={`w-1.5 h-1.5 rounded-full ${isDbOk ? 'bg-emerald-500' : 'bg-amber-500'}`} />
                   {isDbOk ? 'Ready' : 'Waiting'}
@@ -290,13 +292,14 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
 
               {/* Telemetry Storage Meter (10,000 Records Cap) */}
               {telemetryStats && (
-                <div className="h-8 px-2.5 rounded-lg bg-slate-100 border border-slate-200 text-xs font-medium inline-flex items-center gap-1.5 flex-shrink-0">
-                  <HardDrive className="w-3.5 h-3.5 text-slate-500" />
+                <div className="h-8 px-2.5 rounded-lg bg-slate-100 border border-slate-200 text-xs font-medium inline-flex items-center gap-1.5">
+                  <HardDrive className="w-3.5 h-3.5 text-slate-500 flex-shrink-0" />
                   <span className="hidden sm:inline text-slate-500">Storage:</span>
-                  <span className="font-semibold text-slate-800">
+                  <span className="font-semibold text-slate-800 whitespace-nowrap">
                     {(telemetryStats.total_records || 0).toLocaleString()} / {(telemetryStats.max_records || 10000).toLocaleString()}
                   </span>
                   <button
+                    type="button"
                     onClick={handlePruneTelemetry}
                     disabled={isPruning}
                     title="Prune older records to 10,000 cap"
@@ -307,12 +310,12 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
                 </div>
               )}
 
-              {/* Manual Refresh Button (Clipped icon, zero layout movement on click) */}
+              {/* Manual Refresh Button */}
               <button
                 type="button"
                 onClick={loadAdminData}
                 disabled={isRefreshing}
-                className="h-8 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 flex-shrink-0 cursor-pointer"
+                className="h-8 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 cursor-pointer"
                 title="Refresh user accounts"
               >
                 <span className="w-3.5 h-3.5 flex items-center justify-center flex-shrink-0 overflow-hidden">
@@ -322,16 +325,16 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
               </button>
 
               {/* Admin profile & Sign Out */}
-              <div className="h-8 flex items-center gap-2 pl-2 border-l border-slate-200 flex-shrink-0">
+              <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
                 <div className="hidden sm:block text-right">
-                  <div className="text-xs font-bold text-slate-900 leading-tight">{currentUser?.name || 'Administrator'}</div>
+                  <div className="text-xs font-bold text-slate-900 leading-tight whitespace-nowrap">{currentUser?.name || 'Administrator'}</div>
                   <div className="text-[10px] font-mono text-slate-400 leading-tight">@{currentUser?.username || 'admin'}</div>
                 </div>
 
                 <button
                   type="button"
                   onClick={onLogout}
-                  className="h-8 px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold inline-flex items-center gap-1.5 transition-colors shadow-xs flex-shrink-0 cursor-pointer"
+                  className="h-8 px-3 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold inline-flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer whitespace-nowrap"
                   title="Sign Out of Admin Console"
                 >
                   <LogOut className="w-3.5 h-3.5" />
@@ -371,9 +374,9 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
             </div>
           )}
 
-          {/* Top Supervisory Stats Ribbon (Solid, Fixed Height Grid) */}
+          {/* Top Supervisory Stats Ribbon */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-            <div className="p-4 h-20 rounded-2xl bg-white border border-slate-200 shadow-xs flex items-center gap-3">
+            <div className="p-4 min-h-[5rem] rounded-2xl bg-white border border-slate-200 shadow-xs flex items-center gap-3">
               <div className="p-3 rounded-xl bg-amber-50 text-amber-600 border border-amber-200 flex-shrink-0">
                 <Users className="w-5 h-5" />
               </div>
@@ -383,7 +386,7 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
               </div>
             </div>
 
-            <div className="p-4 h-20 rounded-2xl bg-white border border-slate-200 shadow-xs flex items-center gap-3">
+            <div className="p-4 min-h-[5rem] rounded-2xl bg-white border border-slate-200 shadow-xs flex items-center gap-3">
               <div className="p-3 rounded-xl bg-emerald-50 text-emerald-600 border border-emerald-200 flex-shrink-0">
                 <UserCheck className="w-5 h-5" />
               </div>
@@ -393,7 +396,7 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
               </div>
             </div>
 
-            <div className="p-4 h-20 rounded-2xl bg-white border border-slate-200 shadow-xs flex items-center gap-3">
+            <div className="p-4 min-h-[5rem] rounded-2xl bg-white border border-slate-200 shadow-xs flex items-center gap-3">
               <div className="p-3 rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-200 flex-shrink-0">
                 <Shield className="w-5 h-5" />
               </div>
@@ -407,8 +410,8 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
           {/* USER MANAGEMENT DIRECTORY (Rock Solid, Non-Moving Card) */}
           <div className="space-y-4">
             
-            {/* Toolbar & Filter Bar (Fixed Stable Height) */}
-            <div className="bg-white px-4 py-3 sm:py-0 sm:h-16 rounded-2xl border border-slate-200 shadow-xs flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 flex-shrink-0">
+            {/* Toolbar & Filter Bar */}
+            <div className="bg-white px-4 py-3 rounded-2xl border border-slate-200 shadow-xs flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
               <div className="relative flex-1 max-w-md">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
@@ -464,19 +467,19 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
               </div>
             </div>
 
-            {/* Users Table / Directory Card (Stable, No Movement) */}
+            {/* Users Table / Directory Card */}
             <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
-              <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50/70">
-                <div>
+              <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
+                <div className="min-w-0">
                   <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                    <Users className="w-4 h-4 text-amber-600" />
+                    <Users className="w-4 h-4 text-amber-600 flex-shrink-0" />
                     <span>Registered User Accounts</span>
                   </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Superuser Directory: Showing {filteredUsers.length} of {userList.length} accounts with user removal authorization
                   </p>
                 </div>
-                <span className="px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800 border border-amber-300">
+                <span className="px-3 py-1 rounded-full text-xs font-bold bg-amber-100 text-amber-800 border border-amber-300 flex-shrink-0">
                   {filteredUsers.length} Listed
                 </span>
               </div>
@@ -489,7 +492,7 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
                 </div>
               ) : (
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs border-collapse">
+                  <table className="w-full min-w-[920px] text-left text-xs border-collapse">
                     <thead className="bg-slate-100 text-slate-500 font-bold uppercase tracking-wider text-[10px]">
                       <tr>
                         <th className="px-6 py-3.5">User & Account</th>
@@ -617,7 +620,7 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
 
                             {/* 6. Admin Actions: Forward to Dashboard & Remove User */}
                             <td className="px-6 py-4 text-right">
-                              <div className="flex items-center justify-end gap-2">
+                              <div className="flex items-center justify-end gap-2 whitespace-nowrap">
                                 <button
                                   type="button"
                                   onClick={(e) => {

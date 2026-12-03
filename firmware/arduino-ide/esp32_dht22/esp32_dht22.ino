@@ -1,6 +1,6 @@
 /**
  * ==============================================================================
- * IoT Platform - Days 3–4: ESP32 + DHT22 Firmware (Arduino IDE Sketch)
+ * IoT Platform - ESP32 + DHT22 Firmware (Arduino IDE Sketch)
  * ==============================================================================
  * Requirements:
  *  - Boards Manager: esp32 by Espressif Systems
@@ -8,17 +8,43 @@
  *      1. "DHT sensor library" by Adafruit
  *      2. "Adafruit Unified Sensor" by Adafruit
  *      3. "PubSubClient" by Nick O'Leary
- *      4. "ArduinoJson" by Benoit Blanchon (v6 or v7)
+ *      4. "ArduinoJson" by Benoit Blanchon (v7+)
+ *  - Built-in ESP32 core libraries used: WiFi, WebServer, DNSServer, HTTPClient, HTTPUpdate, Preferences
  * ==============================================================================
  */
 
 #include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
 #include <HTTPClient.h>
 #include <HTTPUpdate.h>
 #include <PubSubClient.h>
 #include <DHT.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include "config.h"
+
+#ifndef BACKEND_HOST
+#define BACKEND_HOST MQTT_BROKER
+#endif
+#ifndef BACKEND_PORT
+#define BACKEND_PORT 8080
+#endif
+#ifndef CLAIM_TOKEN
+#define CLAIM_TOKEN ""
+#endif
+#ifndef DEVICE_AUTH_TOKEN
+#define DEVICE_AUTH_TOKEN ""
+#endif
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION "v1.0.0"
+#endif
+#ifndef FACTORY_RESET_PIN
+#define FACTORY_RESET_PIN 0
+#endif
+#ifndef SETUP_AP_PASSWORD
+#define SETUP_AP_PASSWORD "iot-setup-2026"
+#endif
 
 // ------------------------------------------------------------------------------
 // Global Instances & Objects
@@ -26,37 +52,370 @@
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
 DHT dht(DHT_PIN, DHT_TYPE);
+Preferences prefs;
+WebServer portalServer(80);
+DNSServer dnsServer;
+
+// Runtime Provisioned Configuration (loaded from NVS, falling back to config.h)
+static String runtimeWifiSSID;
+static String runtimeWifiPass;
+static String runtimeMqttBroker;
+static uint16_t runtimeMqttPort = MQTT_PORT;
+static String runtimeBackendHost;
+static uint16_t runtimeBackendPort = BACKEND_PORT;
+static String runtimeClaimToken;
+static String runtimeDeviceName;
+static String runtimeDeviceID;
+static String runtimeTenantID;
+static String runtimeAuthToken;
+
+static bool isPortalActive = false;
+static bool isProvisioned  = false;
 
 // ------------------------------------------------------------------------------
 // Timing & Backoff State Variables
 // ------------------------------------------------------------------------------
-static unsigned long lastPublishMillis   = 0;
-static unsigned long lastWifiRetryMillis = 0;
-static unsigned long wifiBackoffMs       = INITIAL_BACKOFF_MS;
-static unsigned long lastMqttRetryMillis = 0;
-static unsigned long mqttBackoffMs       = INITIAL_BACKOFF_MS;
-static uint32_t      messageSequence     = 0;
-static unsigned long publishIntervalMs   = PUBLISH_INTERVAL_MS;
+static unsigned long lastPublishMillis    = 0;
+static unsigned long lastWifiRetryMillis  = 0;
+static unsigned long wifiBackoffMs        = INITIAL_BACKOFF_MS;
+static unsigned long wifiDisconnectedAt   = 0;
+static unsigned long lastMqttRetryMillis  = 0;
+static unsigned long mqttBackoffMs        = INITIAL_BACKOFF_MS;
+static unsigned long lastClaimRetryMillis = 0;
+static unsigned long resetBtnPressedAt    = 0;
+static uint32_t      messageSequence      = 0;
+static unsigned long publishIntervalMs    = PUBLISH_INTERVAL_MS;
 
 // Actuation & Hardware State
 static bool relayState = false;
 static bool ledState   = false;
 
 // Topic buffers
-static char telemetryTopic[128];
-static char statusTopic[128];
-static char commandTopic[128];
-static char ackTopic[128];
+static char telemetryTopic[192];
+static char statusTopic[192];
+static char commandTopic[192];
+static char ackTopic[192];
 
 // ------------------------------------------------------------------------------
 // Function Declarations
 // ------------------------------------------------------------------------------
+void loadProvisioningFromNVS();
+void clearProvisioningNVS();
+void rebuildTopics();
+void startCaptivePortal();
+void handleCaptivePortal();
 void setupWiFi();
 void maintainWiFiConnection();
+bool provisionViaClaimToken();
 void maintainMQTTConnection();
 void publishTelemetry();
+void checkFactoryResetButton();
 void blinkLED(uint8_t count, unsigned int durationMs);
 void onMqttMessage(char* topic, byte* payload, unsigned int length);
+
+static String htmlEscape(const String& in) {
+    String out = in;
+    out.replace("&", "&amp;");
+    out.replace("<", "&lt;");
+    out.replace(">", "&gt;");
+    out.replace("\"", "&quot;");
+    return out;
+}
+
+void loadProvisioningFromNVS() {
+    prefs.begin("iot_prov", false);
+    runtimeWifiSSID    = prefs.getString("wifi_ssid", WIFI_SSID);
+    runtimeWifiPass    = prefs.getString("wifi_pass", WIFI_PASSWORD);
+    runtimeMqttBroker  = prefs.getString("mqtt_broker", MQTT_BROKER);
+    runtimeMqttPort    = (uint16_t)prefs.getUInt("mqtt_port", MQTT_PORT);
+    runtimeBackendHost = prefs.getString("backend_host", BACKEND_HOST);
+    runtimeBackendPort = (uint16_t)prefs.getUInt("backend_port", BACKEND_PORT);
+    runtimeClaimToken  = prefs.getString("claim_token", CLAIM_TOKEN);
+    runtimeDeviceName  = prefs.getString("device_name", "");
+    runtimeDeviceID    = prefs.getString("device_id", DEVICE_ID);
+    runtimeTenantID    = prefs.getString("tenant_id", TENANT_ID);
+    runtimeAuthToken   = prefs.getString("auth_token", DEVICE_AUTH_TOKEN);
+    prefs.end();
+
+    if (runtimeMqttBroker.length() == 0)  runtimeMqttBroker = MQTT_BROKER;
+    if (runtimeBackendHost.length() == 0) runtimeBackendHost = runtimeMqttBroker;
+    if (runtimeMqttPort == 0)             runtimeMqttPort = MQTT_PORT;
+    if (runtimeBackendPort == 0)          runtimeBackendPort = BACKEND_PORT;
+    if (runtimeDeviceID.length() == 0)    runtimeDeviceID = DEVICE_ID;
+    if (runtimeTenantID.length() == 0)    runtimeTenantID = TENANT_ID;
+
+    isProvisioned = (runtimeAuthToken.length() > 0);
+}
+
+void clearProvisioningNVS() {
+    prefs.begin("iot_prov", false);
+    prefs.clear();
+    prefs.end();
+    Serial.println("[NVS] Provisioning storage cleared (factory reset).");
+}
+
+void rebuildTopics() {
+    if (runtimeTenantID.length() > 0) {
+        snprintf(telemetryTopic, sizeof(telemetryTopic), "tenants/%s/devices/%s/telemetry", runtimeTenantID.c_str(), runtimeDeviceID.c_str());
+        snprintf(statusTopic, sizeof(statusTopic), "tenants/%s/devices/%s/status", runtimeTenantID.c_str(), runtimeDeviceID.c_str());
+        snprintf(commandTopic, sizeof(commandTopic), "tenants/%s/devices/%s/commands", runtimeTenantID.c_str(), runtimeDeviceID.c_str());
+        snprintf(ackTopic, sizeof(ackTopic), "tenants/%s/devices/%s/command_ack", runtimeTenantID.c_str(), runtimeDeviceID.c_str());
+    } else {
+        snprintf(telemetryTopic, sizeof(telemetryTopic), "%s/%s/telemetry", MQTT_TOPIC_PREFIX, runtimeDeviceID.c_str());
+        snprintf(statusTopic, sizeof(statusTopic), "%s/%s/status", MQTT_TOPIC_PREFIX, runtimeDeviceID.c_str());
+        snprintf(commandTopic, sizeof(commandTopic), "%s/%s/commands", MQTT_TOPIC_PREFIX, runtimeDeviceID.c_str());
+        snprintf(ackTopic, sizeof(ackTopic), "%s/%s/command_ack", MQTT_TOPIC_PREFIX, runtimeDeviceID.c_str());
+    }
+}
+
+bool needsCaptivePortalSetup() {
+    if (runtimeWifiSSID.length() == 0 || runtimeWifiSSID == "YOUR_WIFI_SSID") {
+        return true;
+    }
+    if (runtimeAuthToken.length() == 0 && runtimeClaimToken.length() == 0) {
+        return true;
+    }
+    return false;
+}
+
+String buildPortalPage() {
+    int n = WiFi.scanNetworks();
+    String optionsHtml;
+    for (int i = 0; i < n && i < 15; i++) {
+        String ssid = WiFi.SSID(i);
+        if (ssid.length() == 0) continue;
+        optionsHtml += "<option value='" + htmlEscape(ssid) + "'>" + htmlEscape(ssid) + " (" + String(WiFi.RSSI(i)) + " dBm)</option>";
+    }
+
+    String defaultHost = (runtimeBackendHost == "192.168.1.100") ? "" : runtimeBackendHost;
+    String defaultSsid = (runtimeWifiSSID == "YOUR_WIFI_SSID") ? "" : runtimeWifiSSID;
+
+    String html = F(
+        "<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>IoT Node Provisioning</title>"
+        "<style>"
+        "body{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:18px}"
+        ".card{max-width:440px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:14px;padding:20px}"
+        "h1{font-size:18px;margin:0 0 6px;color:#34d399}p{font-size:12px;color:#94a3b8;margin:0 0 16px}"
+        "label{display:block;font-size:11px;font-weight:700;text-transform:uppercase;color:#94a3b8;margin:10px 0 4px}"
+        "input,select{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#f8fafc;font-size:13px}"
+        "button{width:100%;margin-top:16px;padding:12px;border:0;border-radius:10px;background:#10b981;color:#022c22;font-weight:700;font-size:14px;cursor:pointer}"
+        ".row{display:flex;gap:10px}.row>div{flex:1}"
+        "details{margin-top:12px;border-top:1px solid #334155;padding-top:10px}summary{font-size:12px;color:#38bdf8;cursor:pointer}"
+        "</style></head><body><div class='card'>"
+        "<h1>IoT Node Provisioning</h1>"
+        "<p>Configure Wi-Fi and your IoT Platform claim token. MAC: "
+    );
+    html += WiFi.macAddress() + F("</p><form method='POST' action='/save'>");
+    if (optionsHtml.length() > 0) {
+        html += F("<label>Nearby Wi-Fi Networks</label><select onchange=\"document.getElementById('ssid').value=this.value\"><option value=''>-- Select network --</option>");
+        html += optionsHtml + F("</select>");
+    }
+    html += F("<label>Wi-Fi SSID *</label><input id='ssid' name='wifi_ssid' required value='");
+    html += htmlEscape(defaultSsid) + F("' placeholder='Office_WiFi'>");
+    html += F("<label>Wi-Fi Password</label><input name='wifi_pass' type='password' placeholder='Leave blank if open network'>");
+    html += F("<label>Server / Host IP *</label><input name='backend_host' required value='");
+    html += htmlEscape(defaultHost) + F("' placeholder='192.168.1.50'>");
+    html += F("<div class='row'><div><label>API Port</label><input name='backend_port' type='number' value='");
+    html += String(runtimeBackendPort) + F("'></div><div><label>MQTT Port</label><input name='mqtt_port' type='number' value='");
+    html += String(runtimeMqttPort) + F("'></div></div>");
+    html += F("<label>Claim Token (from Dashboard)</label><input name='claim_token' value='");
+    html += htmlEscape(runtimeClaimToken) + F("' placeholder='prov_...'>");
+    html += F("<label>Device Name (optional)</label><input name='device_name' value='");
+    html += htmlEscape(runtimeDeviceName) + F("' placeholder='Cold Room Sensor 01'>");
+    html += F("<details><summary>Manual Credentials (if not using Claim Token)</summary>"
+              "<label>Device ID</label><input name='device_id' placeholder='esp32-dht22-01'>"
+              "<label>Tenant ID</label><input name='tenant_id' placeholder='a0000000-...'>"
+              "<label>Device Auth Token</label><input name='auth_token' placeholder='dev_tok_...'>"
+              "</details>"
+              "<button type='submit'>Save &amp; Provision Device</button></form></div></body></html>");
+    return html;
+}
+
+void startCaptivePortal() {
+    if (isPortalActive) return;
+
+    WiFi.disconnect(true);
+    delay(100);
+    WiFi.mode(WIFI_AP_STA);
+
+    String mac = WiFi.macAddress();
+    mac.replace(":", "");
+    String apName = "IoT-Setup-" + mac.substring(max(0, (int)mac.length() - 4));
+
+    if (strlen(SETUP_AP_PASSWORD) >= 8) {
+        WiFi.softAP(apName.c_str(), SETUP_AP_PASSWORD);
+    } else {
+        WiFi.softAP(apName.c_str());
+    }
+    delay(200);
+    IPAddress apIP = WiFi.softAPIP();
+
+    dnsServer.start(53, "*", apIP);
+
+    portalServer.on("/", HTTP_GET, []() {
+        portalServer.send(200, "text/html", buildPortalPage());
+    });
+
+    portalServer.on("/save", HTTP_POST, []() {
+        String ssid      = portalServer.arg("wifi_ssid");
+        String pass      = portalServer.arg("wifi_pass");
+        String host      = portalServer.arg("backend_host");
+        uint16_t bPort   = (uint16_t)portalServer.arg("backend_port").toInt();
+        uint16_t mPort   = (uint16_t)portalServer.arg("mqtt_port").toInt();
+        String cTok      = portalServer.arg("claim_token");
+        String dName     = portalServer.arg("device_name");
+        String dId       = portalServer.arg("device_id");
+        String tId       = portalServer.arg("tenant_id");
+        String aTok      = portalServer.arg("auth_token");
+
+        ssid.trim(); host.trim(); cTok.trim(); dName.trim(); dId.trim(); tId.trim(); aTok.trim();
+        if (bPort == 0) bPort = 8080;
+        if (mPort == 0) mPort = 1883;
+
+        if (ssid.length() == 0 || host.length() == 0 || (cTok.length() == 0 && aTok.length() == 0)) {
+            portalServer.send(400, "text/html", "<h3>Missing required Wi-Fi SSID, Server Host, or Claim/Auth Token.</h3><a href='/'>Go Back</a>");
+            return;
+        }
+
+        prefs.begin("iot_prov", false);
+        prefs.putString("wifi_ssid", ssid);
+        prefs.putString("wifi_pass", pass);
+        prefs.putString("backend_host", host);
+        prefs.putUInt("backend_port", bPort);
+        prefs.putString("mqtt_broker", host);
+        prefs.putUInt("mqtt_port", mPort);
+        prefs.putString("claim_token", cTok);
+        prefs.putString("device_name", dName);
+        if (dId.length() > 0) prefs.putString("device_id", dId);
+        if (tId.length() > 0) prefs.putString("tenant_id", tId);
+        if (aTok.length() > 0) {
+            prefs.putString("auth_token", aTok);
+            prefs.putString("claim_token", "");
+        } else {
+            prefs.putString("auth_token", "");
+        }
+        prefs.end();
+
+        portalServer.send(200, "text/html",
+            "<html><body style='font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:24px;text-align:center'>"
+            "<h2 style='color:#34d399'>Settings Saved!</h2>"
+            "<p>Rebooting node to connect and claim credentials...</p></body></html>");
+        delay(1200);
+        ESP.restart();
+    });
+
+    portalServer.onNotFound([]() {
+        portalServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString() + "/", true);
+        portalServer.send(302, "text/plain", "");
+    });
+
+    portalServer.begin();
+    isPortalActive = true;
+
+    Serial.println("==================================================");
+    Serial.println("   PROVISIONING CAPTIVE PORTAL ACTIVE");
+    Serial.printf("   Wi-Fi AP SSID: %s\n", apName.c_str());
+    if (strlen(SETUP_AP_PASSWORD) >= 8) {
+        Serial.printf("   Wi-Fi AP Pass: %s\n", SETUP_AP_PASSWORD);
+    }
+    Serial.printf("   Portal URL:   http://%s\n", apIP.toString().c_str());
+    Serial.println("==================================================");
+}
+
+void handleCaptivePortal() {
+    dnsServer.processNextRequest();
+    portalServer.handleClient();
+    static unsigned long lastBlink = 0;
+    if (millis() - lastBlink >= 400) {
+        lastBlink = millis();
+        digitalWrite(STATUS_LED_PIN, !digitalRead(STATUS_LED_PIN));
+    }
+}
+
+bool provisionViaClaimToken() {
+    if (runtimeClaimToken.length() == 0) {
+        return isProvisioned;
+    }
+
+    HTTPClient http;
+    String claimUrl = String("http://") + runtimeBackendHost + ":" + String(runtimeBackendPort) + "/api/v1/devices/claim";
+    http.begin(claimUrl);
+    http.addHeader("Content-Type", "application/json");
+
+    JsonDocument reqDoc;
+    reqDoc["claim_token"]      = runtimeClaimToken;
+    reqDoc["hardware_id"]      = WiFi.macAddress();
+    if (runtimeDeviceName.length() > 0) {
+        reqDoc["name"] = runtimeDeviceName;
+    }
+    reqDoc["device_type"]      = "ESP32 + DHT22";
+    reqDoc["firmware_version"] = FIRMWARE_VERSION;
+
+    char reqBody[320];
+    serializeJson(reqDoc, reqBody);
+
+    Serial.printf("[PROVISION] Claiming device at %s (MAC: %s)...\n", claimUrl.c_str(), WiFi.macAddress().c_str());
+    int code = http.POST(reqBody);
+    if (code >= 200 && code < 300) {
+        String respStr = http.getString();
+        JsonDocument respDoc;
+        if (!deserializeJson(respDoc, respStr)) {
+            const char* tId  = respDoc["tenant_id"] | "";
+            const char* dId  = respDoc["device_id"] | "";
+            const char* aTok = respDoc["auth_token"] | "";
+            if (strlen(dId) > 0 && strlen(aTok) > 0) {
+                runtimeTenantID  = tId;
+                runtimeDeviceID  = dId;
+                runtimeAuthToken = aTok;
+                runtimeClaimToken = "";
+
+                prefs.begin("iot_prov", false);
+                prefs.putString("tenant_id", runtimeTenantID);
+                prefs.putString("device_id", runtimeDeviceID);
+                prefs.putString("auth_token", runtimeAuthToken);
+                prefs.putString("claim_token", "");
+                prefs.end();
+
+                isProvisioned = true;
+                rebuildTopics();
+                Serial.printf("[PROVISION] Success! Claimed device_id='%s' in tenant='%s'\n",
+                              runtimeDeviceID.c_str(), runtimeTenantID.c_str());
+                http.end();
+                return true;
+            }
+        }
+    } else {
+        Serial.printf("[PROVISION] Claim failed (HTTP %d): %s\n", code, http.getString().c_str());
+        if (code == 401 || code == 400) {
+            prefs.begin("iot_prov", false);
+            prefs.putString("claim_token", "");
+            prefs.end();
+            runtimeClaimToken = "";
+            http.end();
+            startCaptivePortal();
+            return false;
+        }
+    }
+    http.end();
+    return false;
+}
+
+void checkFactoryResetButton() {
+    if (digitalRead(FACTORY_RESET_PIN) == LOW) {
+        if (resetBtnPressedAt == 0) {
+            resetBtnPressedAt = millis();
+        } else if (millis() - resetBtnPressedAt >= 3000) {
+            Serial.println("[RESET] Factory reset button held 3s! Clearing NVS and restarting...");
+            blinkLED(6, 80);
+            clearProvisioningNVS();
+            delay(300);
+            ESP.restart();
+        }
+    } else {
+        resetBtnPressedAt = 0;
+    }
+}
 
 // ------------------------------------------------------------------------------
 // Setup
@@ -67,39 +426,41 @@ void setup() {
 
     pinMode(STATUS_LED_PIN, OUTPUT);
     digitalWrite(STATUS_LED_PIN, LOW);
+    pinMode(FACTORY_RESET_PIN, INPUT_PULLUP);
 #ifdef RELAY_PIN
     pinMode(RELAY_PIN, OUTPUT);
     digitalWrite(RELAY_PIN, LOW);
 #endif
 
-    // Format topic strings
-    snprintf(telemetryTopic, sizeof(telemetryTopic), "%s/%s/telemetry", MQTT_TOPIC_PREFIX, DEVICE_ID);
-    snprintf(statusTopic, sizeof(statusTopic), "%s/%s/status", MQTT_TOPIC_PREFIX, DEVICE_ID);
-    snprintf(commandTopic, sizeof(commandTopic), "%s/%s/commands", MQTT_TOPIC_PREFIX, DEVICE_ID);
-    snprintf(ackTopic, sizeof(ackTopic), "%s/%s/command_ack", MQTT_TOPIC_PREFIX, DEVICE_ID);
+    loadProvisioningFromNVS();
+    rebuildTopics();
 
     Serial.println();
     Serial.println("==================================================");
     Serial.println("   IoT Platform: ESP32 + DHT22 Firmware Node");
     Serial.println("==================================================");
-    Serial.printf("Device ID:      %s\n", DEVICE_ID);
-    Serial.printf("Tenant ID:      %s\n", TENANT_ID);
+    Serial.printf("Device ID:      %s\n", runtimeDeviceID.c_str());
+    Serial.printf("Tenant ID:      %s\n", runtimeTenantID.c_str());
+    Serial.printf("Server Host:    %s (HTTP:%u / MQTT:%u)\n",
+                  runtimeBackendHost.c_str(), runtimeBackendPort, runtimeMqttPort);
+    Serial.printf("Provisioned:    %s\n", isProvisioned ? "YES" : (runtimeClaimToken.length() > 0 ? "PENDING (Claim Token)" : "UNCONFIGURED (Captive Portal)"));
     Serial.printf("DHT Pin:        GPIO %d (Type: DHT22)\n", DHT_PIN);
     Serial.printf("Telemetry Topic:%s\n", telemetryTopic);
     Serial.printf("Command Topic:  %s\n", commandTopic);
-    Serial.printf("Publish Rate:   Every %d ms\n", PUBLISH_INTERVAL_MS);
     Serial.println("==================================================");
 
-    // Initialize DHT sensor
     dht.begin();
     Serial.println("[DHT22] Sensor initialized.");
 
-    // Configure MQTT client & downlink callback
-    mqttClient.setServer(MQTT_BROKER, MQTT_PORT);
-    mqttClient.setCallback(onMqttMessage);
-    mqttClient.setBufferSize(512);
+    if (needsCaptivePortalSetup()) {
+        startCaptivePortal();
+        return;
+    }
 
-    // Initial WiFi connection attempt
+    mqttClient.setServer(runtimeMqttBroker.c_str(), runtimeMqttPort);
+    mqttClient.setCallback(onMqttMessage);
+    mqttClient.setBufferSize(768);
+
     setupWiFi();
 }
 
@@ -107,26 +468,34 @@ void setup() {
 // Main Loop (Non-blocking)
 // ------------------------------------------------------------------------------
 void loop() {
-    // 1. Maintain WiFi with backoff
-    maintainWiFiConnection();
+    checkFactoryResetButton();
 
-    // If WiFi is disconnected, skip MQTT handling until WiFi returns
+    if (isPortalActive) {
+        handleCaptivePortal();
+        return;
+    }
+
+    maintainWiFiConnection();
     if (WiFi.status() != WL_CONNECTED) {
         return;
     }
 
-    // 2. Maintain MQTT with backoff
-    maintainMQTTConnection();
+    if (!isProvisioned && runtimeClaimToken.length() > 0) {
+        unsigned long now = millis();
+        if (lastClaimRetryMillis == 0 || now - lastClaimRetryMillis >= 10000) {
+            lastClaimRetryMillis = now;
+            provisionViaClaimToken();
+        }
+        return;
+    }
 
-    // If MQTT is disconnected, do not attempt to publish
+    maintainMQTTConnection();
     if (!mqttClient.connected()) {
         return;
     }
 
-    // 3. Process MQTT incoming packets / keep-alive pings
     mqttClient.loop();
 
-    // 4. Publish telemetry on configured interval
     unsigned long currentMillis = millis();
     if (currentMillis - lastPublishMillis >= publishIntervalMs) {
         lastPublishMillis = currentMillis;
@@ -134,21 +503,17 @@ void loop() {
     }
 }
 
-// ------------------------------------------------------------------------------
-// WiFi Initialization
-// ------------------------------------------------------------------------------
 void setupWiFi() {
-    Serial.printf("[WiFi] Initiating connection to SSID: '%s'...\n", WIFI_SSID);
+    Serial.printf("[WiFi] Initiating connection to SSID: '%s'...\n", runtimeWifiSSID.c_str());
     WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    WiFi.begin(runtimeWifiSSID.c_str(), runtimeWifiPass.c_str());
     lastWifiRetryMillis = millis();
+    wifiDisconnectedAt = millis();
 }
 
-// ------------------------------------------------------------------------------
-// WiFi Connection Maintenance with Exponential Backoff
-// ------------------------------------------------------------------------------
 void maintainWiFiConnection() {
     if (WiFi.status() == WL_CONNECTED) {
+        wifiDisconnectedAt = 0;
         if (wifiBackoffMs != INITIAL_BACKOFF_MS) {
             Serial.printf("[WiFi] Connected! IP Address: %s (RSSI: %d dBm)\n",
                           WiFi.localIP().toString().c_str(), WiFi.RSSI());
@@ -157,26 +522,25 @@ void maintainWiFiConnection() {
         return;
     }
 
-    // WiFi is disconnected: check if backoff duration has elapsed
+    if (wifiDisconnectedAt == 0) {
+        wifiDisconnectedAt = millis();
+    } else if (!isProvisioned && millis() - wifiDisconnectedAt >= 45000) {
+        Serial.println("[WiFi] Initial Wi-Fi connection timed out (45s). Opening Captive Portal...");
+        startCaptivePortal();
+        return;
+    }
+
     unsigned long currentMillis = millis();
     if (currentMillis - lastWifiRetryMillis >= wifiBackoffMs) {
         lastWifiRetryMillis = currentMillis;
-
-        Serial.printf("[WiFi] Connection lost or not established. Reconnecting (backoff: %lu ms)...\n",
-                      wifiBackoffMs);
-
+        Serial.printf("[WiFi] Reconnecting to '%s' (backoff: %lu ms)...\n",
+                      runtimeWifiSSID.c_str(), wifiBackoffMs);
         WiFi.disconnect();
-        WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-        // Exponential backoff capped at MAX_BACKOFF_MS
+        WiFi.begin(runtimeWifiSSID.c_str(), runtimeWifiPass.c_str());
         wifiBackoffMs = min(wifiBackoffMs * 2, (unsigned long)MAX_BACKOFF_MS);
-        Serial.printf("[WiFi] Next retry in %lu ms if still disconnected.\n", wifiBackoffMs);
     }
 }
 
-// ------------------------------------------------------------------------------
-// MQTT Broker Maintenance with Exponential Backoff
-// ------------------------------------------------------------------------------
 void maintainMQTTConnection() {
     if (mqttClient.connected()) {
         return;
@@ -186,16 +550,19 @@ void maintainMQTTConnection() {
     if (currentMillis - lastMqttRetryMillis >= mqttBackoffMs) {
         lastMqttRetryMillis = currentMillis;
 
-        Serial.printf("[MQTT] Connecting to broker %s:%d as '%s' (backoff: %lu ms)...\n",
-                      MQTT_BROKER, MQTT_PORT, DEVICE_ID, mqttBackoffMs);
+        Serial.printf("[MQTT] Connecting to broker %s:%u as '%s' (backoff: %lu ms)...\n",
+                      runtimeMqttBroker.c_str(), runtimeMqttPort, runtimeDeviceID.c_str(), mqttBackoffMs);
 
-        // Connect with Last Will and Testament (LWT)
         bool connected = false;
         if (strlen(MQTT_USER) > 0) {
-            connected = mqttClient.connect(DEVICE_ID, MQTT_USER, MQTT_PASSWORD,
+            connected = mqttClient.connect(runtimeDeviceID.c_str(), MQTT_USER, MQTT_PASSWORD,
+                                           statusTopic, 1, true, "offline");
+        } else if (runtimeAuthToken.length() > 0) {
+            String mqttUsername = runtimeTenantID + ":" + runtimeDeviceID;
+            connected = mqttClient.connect(mqttUsername.c_str(), mqttUsername.c_str(), runtimeAuthToken.c_str(),
                                            statusTopic, 1, true, "offline");
         } else {
-            connected = mqttClient.connect(DEVICE_ID, nullptr, nullptr,
+            connected = mqttClient.connect(runtimeDeviceID.c_str(), nullptr, nullptr,
                                            statusTopic, 1, true, "offline");
         }
 
@@ -203,28 +570,18 @@ void maintainMQTTConnection() {
             Serial.println("[MQTT] Connected to Mosquitto broker successfully!");
             mqttBackoffMs = INITIAL_BACKOFF_MS;
 
-            // Publish device online status
             mqttClient.publish(statusTopic, "online", true);
-
-            // Subscribe to Downlink Commands topic
             mqttClient.subscribe(commandTopic, 1);
             Serial.printf("[MQTT] Subscribed to downlink commands: %s\n", commandTopic);
-
-            // Visual feedback: 2 fast blinks
             blinkLED(2, 60);
         } else {
-            Serial.printf("[MQTT] Connection failed (error code rc=%d). Retrying in %lu ms...\n",
+            Serial.printf("[MQTT] Connection failed (rc=%d). Retrying in %lu ms...\n",
                           mqttClient.state(), mqttBackoffMs);
-
-            // Double backoff duration capped at MAX_BACKOFF_MS
             mqttBackoffMs = min(mqttBackoffMs * 2, (unsigned long)MAX_BACKOFF_MS);
         }
     }
 }
 
-// ------------------------------------------------------------------------------
-// Downlink MQTT Message Callback (Two-Way Device Control & Actuation)
-// ------------------------------------------------------------------------------
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     char payloadStr[length + 1];
     memcpy(payloadStr, payload, length);
@@ -270,13 +627,28 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
         Serial.printf("[ACTUATION] %s\n", resultMsg);
         JsonDocument ackDoc;
         ackDoc["command_id"] = cmdId;
-        ackDoc["device_id"]  = DEVICE_ID;
+        ackDoc["device_id"]  = runtimeDeviceID;
         ackDoc["status"]     = "ACKNOWLEDGED";
         ackDoc["result"]     = resultMsg;
         char ackBuffer[256];
         serializeJson(ackDoc, ackBuffer);
         mqttClient.publish(ackTopic, ackBuffer);
         delay(500);
+        ESP.restart();
+        return;
+    } else if (strcmp(action, "factory_reset") == 0) {
+        snprintf(resultMsg, sizeof(resultMsg), "Clearing NVS provisioning & rebooting into setup portal");
+        Serial.printf("[ACTUATION] %s\n", resultMsg);
+        JsonDocument ackDoc;
+        ackDoc["command_id"] = cmdId;
+        ackDoc["device_id"]  = runtimeDeviceID;
+        ackDoc["status"]     = "ACKNOWLEDGED";
+        ackDoc["result"]     = resultMsg;
+        char ackBuffer[256];
+        serializeJson(ackDoc, ackBuffer);
+        mqttClient.publish(ackTopic, ackBuffer);
+        delay(400);
+        clearProvisioningNVS();
         ESP.restart();
         return;
     } else if (strcmp(action, "ota_update") == 0) {
@@ -291,7 +663,7 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 
             JsonDocument preAck;
             preAck["command_id"] = cmdId;
-            preAck["device_id"]  = DEVICE_ID;
+            preAck["device_id"]  = runtimeDeviceID;
             preAck["status"]     = "IN_PROGRESS";
             preAck["result"]     = resultMsg;
             char preAckBuf[256];
@@ -302,12 +674,16 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 
             httpUpdate.setLedPin(STATUS_LED_PIN, HIGH);
             httpUpdate.rebootOnUpdate(true);
+            String authOtaUrl = String(otaUrl);
+            if (runtimeAuthToken.length() > 0 && authOtaUrl.indexOf("device_token=") == -1) {
+                authOtaUrl += (authOtaUrl.indexOf('?') == -1 ? "?device_token=" : "&device_token=") + runtimeAuthToken;
+            }
             WiFiClient updateClient;
-            t_httpUpdate_return ret = httpUpdate.update(updateClient, otaUrl);
+            t_httpUpdate_return ret = httpUpdate.update(updateClient, authOtaUrl);
 
             switch (ret) {
                 case HTTP_UPDATE_FAILED:
-                    snprintf(resultMsg, sizeof(resultMsg), "OTA Failed (code %d): %s", 
+                    snprintf(resultMsg, sizeof(resultMsg), "OTA Failed (code %d): %s",
                              httpUpdate.getLastError(), httpUpdate.getLastErrorString().c_str());
                     Serial.printf("[OTA] %s\n", resultMsg);
                     success = false;
@@ -326,10 +702,9 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
         success = false;
     }
 
-    // Publish command acknowledgment
     JsonDocument ackDoc;
     ackDoc["command_id"] = cmdId;
-    ackDoc["device_id"]  = DEVICE_ID;
+    ackDoc["device_id"]  = runtimeDeviceID;
     ackDoc["status"]     = success ? "ACKNOWLEDGED" : "FAILED";
     ackDoc["result"]     = resultMsg;
 
@@ -339,36 +714,33 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     Serial.printf("[ACK] Published to %s: %s\n", ackTopic, ackBuffer);
 }
 
-// ------------------------------------------------------------------------------
-// Sensor Read & Telemetry Publish
-// ------------------------------------------------------------------------------
 void publishTelemetry() {
     float humidity = dht.readHumidity();
-    float temperature = dht.readTemperature(); // Celsius
+    float temperature = dht.readTemperature();
 
     if (isnan(humidity) || isnan(temperature)) {
         Serial.println("[DHT22] Warning: Failed to read from sensor! Check wiring and 4.7k-10k pull-up resistor.");
         return;
     }
 
-    // Round values to 1 decimal place
     temperature = roundf(temperature * 10.0f) / 10.0f;
     humidity = roundf(humidity * 10.0f) / 10.0f;
 
-    // Build JSON telemetry document
     JsonDocument doc;
-    doc["device_id"]     = DEVICE_ID;
-    doc["tenant_id"]     = TENANT_ID;
+    doc["device_id"]     = runtimeDeviceID;
+    doc["tenant_id"]     = runtimeTenantID;
+    if (runtimeAuthToken.length() > 0) {
+        doc["auth_token"] = runtimeAuthToken;
+    }
     doc["temperature_c"] = temperature;
     doc["humidity_pct"]  = humidity;
     doc["seq"]           = ++messageSequence;
     doc["uptime_s"]      = millis() / 1000;
     doc["wifi_rssi"]     = WiFi.RSSI();
 
-    char payloadBuffer[256];
+    char payloadBuffer[384];
     serializeJson(doc, payloadBuffer);
 
-    // Publish via MQTT if broker connected; otherwise fallback to direct HTTP POST to Go backend (:8080)
     bool success = false;
     if (mqttClient.connected()) {
         success = mqttClient.publish(telemetryTopic, payloadBuffer);
@@ -378,9 +750,15 @@ void publishTelemetry() {
         }
     } else if (WiFi.status() == WL_CONNECTED) {
         HTTPClient http;
-        String backendUrl = String("http://") + MQTT_BROKER + ":8080/api/v1/devices/" + DEVICE_ID + "/telemetry";
+        String backendUrl = String("http://") + runtimeBackendHost + ":" + String(runtimeBackendPort) + "/api/v1/devices/" + runtimeDeviceID + "/telemetry";
         http.begin(backendUrl);
         http.addHeader("Content-Type", "application/json");
+        if (runtimeAuthToken.length() > 0) {
+            http.addHeader("X-Device-Token", runtimeAuthToken);
+        }
+        if (runtimeTenantID.length() > 0) {
+            http.addHeader("X-Tenant-ID", runtimeTenantID);
+        }
         int httpCode = http.POST(payloadBuffer);
         if (httpCode >= 200 && httpCode < 300) {
             success = true;
@@ -393,7 +771,6 @@ void publishTelemetry() {
     }
 
     if (success) {
-        // Brief status LED pulse on successful transmission
         digitalWrite(STATUS_LED_PIN, HIGH);
         delay(35);
         digitalWrite(STATUS_LED_PIN, LOW);
@@ -402,9 +779,6 @@ void publishTelemetry() {
     }
 }
 
-// ------------------------------------------------------------------------------
-// Helper: Blink Status LED
-// ------------------------------------------------------------------------------
 void blinkLED(uint8_t count, unsigned int durationMs) {
     for (uint8_t i = 0; i < count; i++) {
         digitalWrite(STATUS_LED_PIN, HIGH);

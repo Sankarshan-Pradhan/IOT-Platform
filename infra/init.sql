@@ -77,6 +77,7 @@ CREATE TABLE IF NOT EXISTS devices (
     device_type VARCHAR(100) DEFAULT 'generic',
     status VARCHAR(50) NOT NULL DEFAULT 'offline',
     auth_token VARCHAR(128),
+    auth_token_hash VARCHAR(128),
     firmware_version VARCHAR(64) DEFAULT 'v1.0.0',
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -87,8 +88,9 @@ CREATE TABLE IF NOT EXISTS devices (
 CREATE INDEX IF NOT EXISTS idx_devices_tenant_id ON devices(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_devices_channel_id ON devices(channel_id);
 CREATE INDEX IF NOT EXISTS idx_devices_status ON devices(status);
+CREATE INDEX IF NOT EXISTS idx_devices_auth_token_hash ON devices(auth_token_hash);
 
--- Migration safety: ensure channel_id column exists if table was previously created
+-- Migration safety: ensure channel_id and auth_token_hash columns exist if table was previously created
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -98,7 +100,33 @@ BEGIN
         ALTER TABLE devices ADD COLUMN channel_id VARCHAR(100) REFERENCES channels(id) ON DELETE SET NULL;
         CREATE INDEX IF NOT EXISTS idx_devices_channel_id ON devices(channel_id);
     END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns 
+        WHERE table_name = 'devices' AND column_name = 'auth_token_hash'
+    ) THEN
+        ALTER TABLE devices ADD COLUMN auth_token_hash VARCHAR(128);
+        CREATE INDEX IF NOT EXISTS idx_devices_auth_token_hash ON devices(auth_token_hash);
+    END IF;
 END $$;
+
+-- 3.1 Provisioning Tokens Table (Bootstrap / Claim tokens for zero-touch onboarding)
+CREATE TABLE IF NOT EXISTS provisioning_tokens (
+    id VARCHAR(64) PRIMARY KEY,
+    token_hash VARCHAR(128) NOT NULL UNIQUE,
+    token_prefix VARCHAR(32) NOT NULL,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    channel_id VARCHAR(100) REFERENCES channels(id) ON DELETE SET NULL,
+    device_type VARCHAR(100) NOT NULL DEFAULT 'ESP32 + DHT22',
+    name_prefix VARCHAR(128) DEFAULT 'ESP32 Sensor',
+    max_uses INTEGER NOT NULL DEFAULT 1,
+    uses_count INTEGER NOT NULL DEFAULT 0,
+    expires_at TIMESTAMPTZ NOT NULL,
+    created_by VARCHAR(64),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_provisioning_tokens_tenant ON provisioning_tokens(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_provisioning_tokens_hash ON provisioning_tokens(token_hash);
 
 -- 4. Telemetry Table (Time-series hypertable for high-throughput metrics)
 CREATE TABLE IF NOT EXISTS telemetry (

@@ -125,7 +125,7 @@ export default function DevicesView({
                           isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
                         }`}
                       />
-                      {device.status || 'online'}
+                      {device.status || 'offline'}
                     </span>
                   </div>
 

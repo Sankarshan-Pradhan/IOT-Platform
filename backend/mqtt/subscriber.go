@@ -18,17 +18,39 @@ type IngestionProcessor interface {
 	ProcessDeviceStatus(tenantID, deviceID, status string) error
 }
 
+// AuthenticatedIngestionProcessor optionally validates per-device auth tokens carried on MQTT payloads.
+type AuthenticatedIngestionProcessor interface {
+	ProcessTelemetryWithToken(tenantID, channelID, deviceID, authToken string, telemetryTime time.Time, payloadData []byte) error
+}
+
+// TenantCommandAckProcessor optionally handles tenant-scoped command acknowledgments.
+type TenantCommandAckProcessor interface {
+	ProcessCommandAckForTenant(tenantID, deviceID string, payloadData []byte) error
+}
+
 type MQTTService struct {
-	client    paho.Client
-	processor IngestionProcessor
+	client        paho.Client
+	processor     IngestionProcessor
+	dynsecEnabled bool
 }
 
 func NewMQTTService(brokerURL, clientID string, processor IngestionProcessor) *MQTTService {
-	svc := &MQTTService{processor: processor}
+	return NewMQTTServiceWithAuth(brokerURL, clientID, "", "", false, processor)
+}
+
+func NewMQTTServiceWithAuth(brokerURL, clientID, username, password string, dynsecEnabled bool, processor IngestionProcessor) *MQTTService {
+	svc := &MQTTService{
+		processor:     processor,
+		dynsecEnabled: dynsecEnabled,
+	}
 
 	opts := paho.NewClientOptions()
 	opts.AddBroker(brokerURL)
 	opts.SetClientID(clientID)
+	if strings.TrimSpace(username) != "" {
+		opts.SetUsername(strings.TrimSpace(username))
+		opts.SetPassword(password)
+	}
 	opts.SetAutoReconnect(true)
 	opts.SetKeepAlive(60 * time.Second)
 	opts.SetPingTimeout(10 * time.Second)
@@ -82,17 +104,142 @@ func (s *MQTTService) PublishCommand(deviceID string, cmdPayload []byte) error {
 	return token.Error()
 }
 
+// PublishCommandForTenant sends a downlink command strictly on the tenant-scoped command topic when tenantID is present.
+func (s *MQTTService) PublishCommandForTenant(tenantID, deviceID string, cmdPayload []byte) error {
+	if s.client == nil || !s.client.IsConnected() {
+		return nil // Non-fatal if broker is not connected in resilient standalone mode
+	}
+	if tenantID != "" {
+		tenantTopic := "tenants/" + tenantID + "/devices/" + deviceID + "/commands"
+		t1 := s.client.Publish(tenantTopic, 1, false, cmdPayload)
+		t1.Wait()
+		return t1.Error()
+	}
+	legacyTopic := "devices/" + deviceID + "/commands"
+	t2 := s.client.Publish(legacyTopic, 1, false, cmdPayload)
+	t2.Wait()
+	return t2.Error()
+}
+
+// MQTTDeviceUsername returns the deterministic per-tenant MQTT username for a device.
+func MQTTDeviceUsername(tenantID, deviceID string) string {
+	if tenantID == "" {
+		tenantID = "a0000000-0000-0000-0000-000000000001"
+	}
+	return tenantID + ":" + deviceID
+}
+
+// MQTTDeviceRole returns the deterministic Mosquitto Dynamic Security role name for a device.
+func MQTTDeviceRole(tenantID, deviceID string) string {
+	if tenantID == "" {
+		tenantID = "a0000000-0000-0000-0000-000000000001"
+	}
+	return "devrole-" + tenantID + "-" + deviceID
+}
+
+// BuildDynSecProvisionPayload constructs the Mosquitto Dynamic Security JSON batch creating/updating
+// the device client credentials and strict per-tenant/per-device topic ACLs.
+func BuildDynSecProvisionPayload(tenantID, deviceID, authToken string) ([]byte, error) {
+	if tenantID == "" {
+		tenantID = "a0000000-0000-0000-0000-000000000001"
+	}
+	username := MQTTDeviceUsername(tenantID, deviceID)
+	roleName := MQTTDeviceRole(tenantID, deviceID)
+	prefix := fmt.Sprintf("tenants/%s/devices/%s", tenantID, deviceID)
+
+	payload := map[string]interface{}{
+		"commands": []map[string]interface{}{
+			{
+				"command":  "createRole",
+				"rolename": roleName,
+				"acls": []map[string]interface{}{
+					{"acltype": "publishClientSend", "topic": prefix + "/telemetry", "allow": true},
+					{"acltype": "publishClientSend", "topic": prefix + "/status", "allow": true},
+					{"acltype": "publishClientSend", "topic": prefix + "/command_ack", "allow": true},
+					{"acltype": "subscribeLiteral", "topic": prefix + "/commands", "allow": true},
+					{"acltype": "unsubscribeLiteral", "topic": prefix + "/commands", "allow": true},
+					{"acltype": "publishClientReceive", "topic": prefix + "/commands", "allow": true},
+				},
+			},
+			{
+				"command":  "createClient",
+				"username": username,
+				"password": authToken,
+				"roles": []map[string]interface{}{
+					{"rolename": roleName, "priority": 1},
+				},
+			},
+			{
+				"command":  "setClientPassword",
+				"username": username,
+				"password": authToken,
+			},
+			{
+				"command":  "addClientRole",
+				"username": username,
+				"rolename": roleName,
+				"priority": 1,
+			},
+		},
+	}
+	return json.Marshal(payload)
+}
+
+// BuildDynSecRevokePayload constructs the Mosquitto Dynamic Security JSON batch to delete a device's client & role.
+func BuildDynSecRevokePayload(tenantID, deviceID string) ([]byte, error) {
+	username := MQTTDeviceUsername(tenantID, deviceID)
+	roleName := MQTTDeviceRole(tenantID, deviceID)
+	payload := map[string]interface{}{
+		"commands": []map[string]interface{}{
+			{"command": "deleteClient", "username": username},
+			{"command": "deleteRole", "rolename": roleName},
+		},
+	}
+	return json.Marshal(payload)
+}
+
+// SyncDeviceCredentials pushes per-device MQTT credentials and topic ACLs to Mosquitto Dynamic Security.
+func (s *MQTTService) SyncDeviceCredentials(tenantID, deviceID, authToken string) error {
+	if !s.dynsecEnabled || s.client == nil || !s.client.IsConnected() || authToken == "" {
+		return nil
+	}
+	payload, err := BuildDynSecProvisionPayload(tenantID, deviceID, authToken)
+	if err != nil {
+		return err
+	}
+	tok := s.client.Publish("$CONTROL/dynamic-security/v1", 1, false, payload)
+	tok.Wait()
+	return tok.Error()
+}
+
+// RevokeDeviceCredentials removes a device's MQTT client & ACL role from Mosquitto Dynamic Security.
+func (s *MQTTService) RevokeDeviceCredentials(tenantID, deviceID string) error {
+	if !s.dynsecEnabled || s.client == nil || !s.client.IsConnected() {
+		return nil
+	}
+	payload, err := BuildDynSecRevokePayload(tenantID, deviceID)
+	if err != nil {
+		return err
+	}
+	tok := s.client.Publish("$CONTROL/dynamic-security/v1", 1, false, payload)
+	tok.Wait()
+	return tok.Error()
+}
+
 func (s *MQTTService) subscribe() {
 	topics := map[string]byte{
-		"devices/+/telemetry":                           1,
-		"tenants/+/devices/+/telemetry":                 1,
-		"channels/+/telemetry":                          1,
-		"tenants/+/channels/+/devices/+/telemetry":      1,
-		"iot/telemetry":                                 1,
-		"devices/+/command_ack":                         1,
-		"tenants/+/devices/+/command_ack":               1,
-		"devices/+/status":                              1,
-		"tenants/+/devices/+/status":                    1,
+		"devices/+/telemetry":                      1,
+		"tenants/+/devices/+/telemetry":            1,
+		"channels/+/telemetry":                     1,
+		"tenants/+/channels/+/devices/+/telemetry": 1,
+		"iot/telemetry":                            1,
+		"devices/+/command_ack":                    1,
+		"tenants/+/devices/+/command_ack":          1,
+		"devices/+/status":                         1,
+		"tenants/+/devices/+/status":               1,
+	}
+	if s.dynsecEnabled {
+		topics["$CONTROL/dynamic-security/v1/response"] = 1
 	}
 
 	for topic, qos := range topics {
@@ -107,6 +254,23 @@ func (s *MQTTService) subscribe() {
 func (s *MQTTService) handleMessage(client paho.Client, msg paho.Message) {
 	topic := msg.Topic()
 	payload := msg.Payload()
+
+	if strings.HasPrefix(topic, "$CONTROL/") {
+		var resp struct {
+			Responses []struct {
+				Command string `json:"command"`
+				Error   string `json:"error"`
+			} `json:"responses"`
+		}
+		if err := json.Unmarshal(payload, &resp); err == nil {
+			for _, r := range resp.Responses {
+				if r.Error != "" && !strings.Contains(strings.ToLower(r.Error), "already exists") {
+					log.Printf("[MQTT DYNSEC] %s error: %s", r.Command, r.Error)
+				}
+			}
+		}
+		return
+	}
 
 	// Handle device online / offline status (LWT and status heartbeats)
 	if strings.HasSuffix(topic, "/status") {
@@ -141,14 +305,19 @@ func (s *MQTTService) handleMessage(client paho.Client, msg paho.Message) {
 	// Handle command acknowledgments from hardware devices
 	if strings.HasSuffix(topic, "/command_ack") {
 		parts := strings.Split(topic, "/")
-		var devID string
+		var devID, tID string
 		if len(parts) >= 2 && parts[0] == "devices" {
 			devID = parts[1]
 		} else if len(parts) >= 4 && parts[0] == "tenants" {
+			tID = parts[1]
 			devID = parts[3]
 		}
 		if s.processor != nil {
-			_ = s.processor.ProcessCommandAck(devID, payload)
+			if tenantAckProc, ok := s.processor.(TenantCommandAckProcessor); ok && tID != "" {
+				_ = tenantAckProc.ProcessCommandAckForTenant(tID, devID, payload)
+			} else {
+				_ = s.processor.ProcessCommandAck(devID, payload)
+			}
 		}
 		log.Printf("[MQTT] Ingested command acknowledgment from device: %s", devID)
 		return
@@ -224,19 +393,36 @@ func (s *MQTTService) handleMessage(client paho.Client, msg paho.Message) {
 		}
 	}
 
-	// Determine sensor payload
+	var authToken string
+	if tok, ok := rawObj["auth_token"].(string); ok && tok != "" {
+		authToken = strings.TrimSpace(tok)
+	} else if tok, ok := rawObj["token"].(string); ok && tok != "" {
+		authToken = strings.TrimSpace(tok)
+	}
+
+	// Determine sensor payload (strip credential fields so tokens are not stored in telemetry history)
 	var sensorPayload []byte
 	if wrapped, ok := rawObj["payload"]; ok {
 		sensorPayload, _ = json.Marshal(wrapped)
 	} else if data, ok := rawObj["data"]; ok {
 		sensorPayload, _ = json.Marshal(data)
+	} else if authToken != "" {
+		delete(rawObj, "auth_token")
+		delete(rawObj, "token")
+		sensorPayload, _ = json.Marshal(rawObj)
 	} else {
 		sensorPayload = payload
 	}
 
 	// Process telemetry via decoupled ingestion processor
 	if s.processor != nil {
-		if err := s.processor.ProcessTelemetry(tenantID, channelID, deviceID, telemetryTime, sensorPayload); err != nil {
+		var err error
+		if authProc, ok := s.processor.(AuthenticatedIngestionProcessor); ok {
+			err = authProc.ProcessTelemetryWithToken(tenantID, channelID, deviceID, authToken, telemetryTime, sensorPayload)
+		} else {
+			err = s.processor.ProcessTelemetry(tenantID, channelID, deviceID, telemetryTime, sensorPayload)
+		}
+		if err != nil {
 			log.Printf("[MQTT] Error processing telemetry for %s: %v", deviceID, err)
 			return
 		}

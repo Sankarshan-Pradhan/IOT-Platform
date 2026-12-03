@@ -10,8 +10,10 @@ Production-grade Arduino/PlatformIO firmware for 1–2 ESP32 nodes connected to 
   - `toggle_led`: Toggles onboard status beacon LED on GPIO 2.
   - `set_interval`: Dynamically changes telemetry publishing interval (1s to 60s).
   - `reboot`: Safely restarts microcontroller via `ESP.restart()`.
-  - `ota_update`: Initiates wireless firmware flashing via `HTTPUpdate`.
+  - `ota_update`: Initiates authenticated wireless firmware flashing via `HTTPUpdate` (appending `device_token`).
 - **Pre-Update OTA Flashing**: Wirelessly downloads and flashes `.bin` binaries over Wi-Fi with dual-partition fail-safe fallback.
+- **Zero-Touch Provisioning & Captive Portal**: Supports bootstrap `CLAIM_TOKEN` (`prov_...`) -> `/api/v1/devices/claim` (MAC-bound), NVS persistence (`Preferences`), WPA2 SoftAP captive portal (`IoT-Setup-XXXX` at `192.168.4.1`), and 3-second `BOOT` button (`GPIO 0`) factory reset.
+- **Mosquitto Dynamic Security Auth**: Connects to Mosquitto using `<tenant_id>:<device_id>` username and per-device `auth_token` password (`dev_tok_...`), publishing to `tenants/<tenant_id>/devices/<device_id>/telemetry`.
 - **MQTT Last Will & Testament (LWT)**: Configures retained `"offline"` payload on `devices/<DEVICE_ID>/status`, with retained `"online"` published upon connection.
 - **Dual Reconnect Exponential Backoff**:
   - **WiFi Backoff**: Exponential backoff from 8s up to 60s (`8s → 16s → 32s → 60s`) providing sufficient time for DHCP handshake negotiation without connection flapping.

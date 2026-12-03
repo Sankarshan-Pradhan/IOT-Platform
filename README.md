@@ -5,12 +5,12 @@
 [![Vite](https://img.shields.io/badge/Vite-6-646CFF?style=flat&logo=vite)](https://vitejs.dev)
 [![TimescaleDB](https://img.shields.io/badge/TimescaleDB-PostgreSQL_16-FDB515?style=flat&logo=postgresql)](https://timescale.com)
 [![Redis](https://img.shields.io/badge/Redis-7_Alpine-DC382D?style=flat&logo=redis)](https://redis.io)
-[![MQTT](https://img.shields.io/badge/MQTT-Mosquitto_2.0-660066?style=flat&logo=eclipsemosquitto)](https://mosquitto.org)
+[![MQTT](https://img.shields.io/badge/MQTT-Mosquitto_2.1_DynSec-660066?style=flat&logo=eclipsemosquitto)](https://mosquitto.org)
 [![Firebase](https://img.shields.io/badge/FCM-HTTP_v1_Push-FFCA28?style=flat&logo=firebase)](https://firebase.google.com)
 [![ESP32](https://img.shields.io/badge/Firmware-ESP32_+_DHT22-E7352C?style=flat&logo=espressif)](https://espressif.com)
 [![Docker](https://img.shields.io/badge/Docker-Compose_Ready-2496ED?style=flat&logo=docker)](https://docker.com)
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind-v3-38B2AC?style=flat&logo=tailwind-css)](https://tailwindcss.com)
-[![Tests](https://img.shields.io/badge/Unit_Tests-21_Passing-success?style=flat&logo=go)](https://golang.org)
+[![Tests](https://img.shields.io/badge/Unit_Tests-50_Passing-success?style=flat&logo=go)](https://golang.org)
 
 A high-performance, enterprise-grade multi-tenant IoT platform designed for high-throughput time-series telemetry ingestion, distributed Redis L1 caching, zero-latency SSE streaming, Google Firebase Cloud Messaging (FCM) mobile push alerts, two-way hardware actuation, auto-scaling radial gauges, TimescaleDB continuous aggregates, data exports, remote OTA firmware updates, and single-command containerization.
 
@@ -22,7 +22,7 @@ If you are new to the platform or exploring specific subsystems, each component 
 
 | Subsystem / Module | Deep-Dive Documentation | Key Topics Covered |
 | :--- | :--- | :--- |
-| **⚙️ Backend API & Ingestion** | **[`backend/README.md`](./backend/README.md)** | Go 1.24 REST API, Paho MQTT subscriber, tenant-scoped SSE broker, Redis L1 cache, BOLA security, and 21 unit tests. |
+| **⚙️ Backend API & Ingestion** | **[`backend/README.md`](./backend/README.md)** | Go 1.24 REST API, Paho MQTT subscriber, Mosquitto DynSec provisioning, tenant-scoped SSE, Redis L1 cache, BOLA security, and 50 unit tests. |
 | **📊 Frontend Dashboard** | **[`frontend/README.md`](./frontend/README.md)** | React 18 + Vite 6 UI, Operator Cockpit, auto-scaling radial gauges, Chart.js trends, FCM push manager, and Nginx reverse proxy. |
 | **📡 Edge Firmware (Root)** | **[`firmware/README.md`](./firmware/README.md)** | ESP32 + DHT22 architecture, 8s DHCP reconnect backoff, MQTT LWT status, two-way downlink actuation, and offline node simulator. |
 | **⚡ ESP32 PlatformIO Node** | **[`firmware/esp32-dht22/README.md`](./firmware/esp32-dht22/README.md)** | PlatformIO build setup, ArduinoJson 7 migration, compile-time `config.h` provisioning, and fail-safe dual-partition OTA. |
@@ -99,8 +99,8 @@ flowchart LR
 
 ### Step 1: Sign Up & Login
 1. Open [`http://localhost:3000`](http://localhost:3000).
-2. Click **Create an account** on the login screen.
-3. Enter your **Full Name**, **Mobile Number**, **Email**, **Username**, and **Password**.
+2. Switch to the **Register New User** tab on the login screen.
+3. Enter your **Full Name**, **Mobile Number**, **Email**, **User ID / Username**, and **Password**.
 4. Log into your dedicated operator session.
 
 ### Step 2: Create Your Workspace (Multi-Tenant Isolation)
@@ -118,22 +118,25 @@ flowchart LR
    - **Topic Route**: e.g., `channels/chan-cold-01/telemetry`
 3. Channels organize edge devices into logical zones and unified MQTT topics.
 
-### Step 4: Register or Assign Sensor Devices
-The platform provides flexible device management:
+### Step 4: Register or Provision Sensor Devices
+Click **Add Device** to open the 3-tab device modal (`AddDeviceModal.jsx`):
 
-- **Assign Existing Devices into a Channel (Recommended)**:
-  - On any channel card, click **+ Add Device**.
-  - Under the **"Select Existing Device"** tab, pick any previously created sensor in the workspace from the dropdown.
-  - Click **Assign Device to Channel** (or **Move Device to Channel**) to link it with 1 click.
-  - Channels dynamically display `Nodes: X connected` and render clickable badges for each device (`[⚡ esp32-sensor-01]`). Click `(×)` on any badge to unlink a device back to standalone status.
-- **Register Brand New Device**:
-  - In **Clients / Devices** or inside the modal's **"Register Brand New Device"** tab, enter a Device ID (e.g. `esp32-dht22-01`), display name, hardware type, and optional channel.
+- **Claim Token (Zero-Touch Onboarding — Recommended)**:
+  - Open the **Claim Token** tab, configure **Name Prefix**, **Device Type**, **Channel**, **Max Uses** (`1` for a single node or `>1` for multi-device fleets), and **Expires**, then click **Generate Claim Token**.
+  - Copy the generated bootstrap claim token (`prov_...`). Your ESP32 exchanges it once via `POST /api/v1/devices/claim` for permanent per-device credentials (`dev_tok_...`) persisted into flash memory (NVS).
+- **Register New (Direct Registration)**:
+  - Open the **Register New** tab, enter a **Device Identifier** (e.g. `esp32-dht22-01`) and **Device Display Name**, and click **Register Device**.
+  - Copy the one-time **Device Auth Token** (`dev_tok_...`) and **MQTT Username** (`<tenant_id>:<device_id>`).
+- **Existing (Channel Assignment)**:
+  - On any channel card, click **Add Device**, pick an existing workspace sensor under the **Existing** tab, and click **Assign Device to Channel** (or click `x` on a channel badge to unlink).
 
-### Step 5: Connect Physical Hardware (ESP32)
-1. Connect your physical ESP32 to your computer via USB.
-2. Open the code in **Arduino IDE** or **PlatformIO** (located in `firmware/esp32-dht22` or `firmware/arduino-ide`).
-3. Set your local Wi-Fi SSID, Password, and your computer's local LAN IP as the MQTT Host (`192.168.x.x:1883`).
-4. Flash the code via USB. Once flashed, the ESP32 connects to Wi-Fi and streams data independently without needing the USB cable!
+### Step 5: Connect Physical Hardware (ESP32 via Arduino IDE or PlatformIO)
+1. Connect your ESP32 via USB and open either `firmware/arduino-ide/esp32_dht22/esp32_dht22.ino` in **Arduino IDE** (installing `DHT sensor library`, `Adafruit Unified Sensor`, `PubSubClient`, and `ArduinoJson`) or `firmware/esp32-dht22` in **PlatformIO**.
+2. Set `MQTT_BROKER` in `config.h` to your host machine's LAN IP (`192.168.x.x`).
+3. Upload the firmware, then either:
+   - Connect to the ESP32 SoftAP **`IoT-Setup-XXXX`** (default pass: `iot-setup-2026`), open `http://192.168.4.1`, enter Wi-Fi + Server IP + your **Claim Token** (`prov_...`) or manual device token, and click **Save & Provision Device**; **or**
+   - Hardcode `WIFI_SSID`, `WIFI_PASSWORD`, and `CLAIM_TOKEN` (or `DEVICE_ID`, `TENANT_ID`, `DEVICE_AUTH_TOKEN`) directly in `config.h`.
+4. Once provisioned, the ESP32 authenticates to Mosquitto using `<tenant_id>:<device_id>` and streams telemetry every 5s over Wi-Fi without needing USB.
 
 ### Step 6: Live Telemetry Visualization
 - Navigate to **Live Dashboard**.
@@ -245,11 +248,12 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 - **Streaming Exporter:** [`backend/handlers/export.go`](backend/handlers/export.go) on `GET /api/v1/devices/{id}/telemetry/export`.
 - **Formats:** Download CSV or JSON formatted history straight from the chart toolbar.
 
-### 7. Over-the-Air (OTA) Updates & Device Provisioning
-- **Per-Device Auth Tokens:** Cryptographically random token generation (`crypto/rand`) and rotation endpoint `POST /api/v1/devices/{id}/token` with synchronized 1-click clipboard copy from the operator dashboard.
-- **Dual Provisioning Architecture:** Supports both Dashboard UI Pre-Registration (`AddDeviceModal.jsx`) and Zero-Touch Auto-Provisioning on edge hardware startup.
-- **Persistent Firmware Storage:** Dedicated Docker volume (`firmware_data:/app/data/firmware`) preserves uploaded `.bin` firmware packages across container upgrades.
-- **Binary Distribution:** Multipart `.bin` binary uploads, SHA-256 verification, and downlink OTA commands executed via ESP32 `httpUpdate.update()`.
+### 7. Zero-Touch Device Provisioning, Over-the-Air (OTA) Updates & MQTT ACLs
+- **Claim-Token Bootstrap Onboarding (`POST /api/v1/devices/claim`)**: Operators generate expiring, single-use or batch claim tokens (`prov_...`) in the UI; ESP32 boards connect via WPA2-protected SoftAP captive portal (`IoT-Setup-XXXX` → `http://192.168.4.1`), exchange their claim token + hardware MAC for permanent per-device credentials saved into NVS (`Preferences`), and prevent duplicate `device_id` hijacking (`409 Conflict`).
+- **Enforced Per-Device Authentication & Token Hashing**: HTTP ingestion (`POST /api/v1/devices/{id}/telemetry`, `/command_ack`) and OTA binary downloads (`GET /api/v1/ota/firmware/{file}`) validate `X-Device-Token` / `Authorization: Bearer` against SHA-256 `auth_token_hash` in PostgreSQL. List endpoints mask tokens, revealing raw tokens only once on creation, claim, or rotation (`POST /api/v1/devices/{id}/token`).
+- **Mosquitto Dynamic Security & Per-Tenant ACLs**: Anonymous MQTT is disabled (`allow_anonymous false`); the Go backend dynamically syncs `<tenant_id>:<device_id>` credentials and strict `tenants/<tenant_id>/devices/<device_id>/...` ACLs via `$CONTROL/dynamic-security/v1` on device create, claim, rotation, and deletion.
+- **Persistent Firmware Storage & Integrity**: Dedicated Docker volume (`firmware_data:/app/data/firmware`) preserves uploaded `.bin` firmware packages with SHA-256 checksums (`checksum_sha`) included in OTA commands.
+- **Production Safety Guardrails**: Set `APP_ENV=production` with [`.env.example`](.env.example) and [`docker-compose.prod.yml`](docker-compose.prod.yml) to enforce non-default secrets, restricted `CORS_ALLOWED_ORIGINS`, graceful shutdown, and MQTTS (`8883`) TLS configuration.
 
 ### 8. End-to-End Multi-Stage Containerization
 - **Backend:** `golang:1.24-alpine` → `alpine:3.20` with integrated healthchecks and persistent firmware volumes.
@@ -260,7 +264,8 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 - **Zero-Drop Auto-Reconnect:** The Go backend features an asynchronous 5-second health worker that continuously verifies broker connectivity via `MQTTService.IsConnected()`.
 - **Cold-Boot Fault Tolerance:** If Mosquitto boots after the backend or restarts dynamically, the worker automatically re-establishes the connection and re-subscribes to all telemetry channels.
 - **Stable DHCP Reconnection Backoff:** Microcontroller firmware starts with an 8,000 ms backoff (`INITIAL_BACKOFF_MS = 8000`) ensuring the ESP32 never aborts during DHCP negotiation.
-- **Unlimited Fleet Scaling:** Workspaces have **zero artificial device caps**. New hardware nodes streaming with your workspace tenant UUID automatically self-register on their first telemetry packet.
+- **Unlimited Fleet Provisioning:** Workspaces have **zero artificial device caps**. Unprovisioned nodes are rejected by default (`ALLOW_AUTO_PROVISION=false`); use multi-use claim tokens (`max_uses`) in the **Claim Token** tab to onboard fleets of concurrent ESP32 boards securely.
+- **High-Throughput Write Path:** Warm in-memory device auth cache, unlocked Redis L1 writes, debounced device online heartbeats, 5-second per-tenant guardrail rule cache, and Postgres pool tuning (`SetMaxOpenConns(20)`) push concurrent HTTP telemetry ingestion past `~1,900–2,130 req/s` with Redis read hits at `~3,500+ req/s`.
 
 ### 10. Automated Global Telemetry Retention & Pruning (10,000 Record Cap)
 - **Automatic Pruning Worker:** An asynchronous 30-second background worker periodically checks if total telemetry rows exceed `MAX_TELEMETRY_RECORDS` (default: 10,000).
@@ -333,7 +338,11 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 | `POST` | `/api/v1/alarms/{id}/acknowledge` | Protected | Acknowledge active alarm |
 | `POST` | `/api/v1/alarms/{id}/resolve` | Protected | Manually resolve active alarm |
 | `DELETE` | `/api/v1/alarms/{id}` | Protected | Delete alarm record |
-| `POST` | `/api/v1/devices/{id}/telemetry` | Public / Device Token | HTTP telemetry ingestion from edge nodes |
+| `POST` | `/api/v1/devices/provision-tokens` | Protected | Generate single-use or batch claim token (`prov_...`) |
+| `GET` | `/api/v1/devices/provision-tokens` | Protected (Scoped) | List active provisioning claim tokens |
+| `DELETE` | `/api/v1/devices/provision-tokens/{id}` | Protected | Revoke provisioning claim token |
+| `POST` | `/api/v1/devices/claim` | Public (Rate-Limited) | Exchange claim token + MAC for permanent device credentials |
+| `POST` | `/api/v1/devices/{id}/telemetry` | Device Token (`X-Device-Token`) | Authenticated HTTP telemetry ingestion from edge nodes |
 | `GET` | `/api/v1/devices/{id}/telemetry/latest` | Protected (Scoped) | Fetch latest telemetry record (`O(1)` snapshot) |
 | `GET` | `/api/v1/devices/{id}/telemetry/history` | Protected (Scoped) | Query time-series telemetry (raw or 1m/5m/1h rollups) |
 | `GET` | `/api/v1/devices/{id}/telemetry/export` | Protected (Scoped) | Stream CSV or JSON historical dataset |
@@ -341,11 +350,11 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 | `POST` | `/api/v1/telemetry/prune` | Protected | Trigger on-demand retention pruning to cap |
 | `GET` | `/api/v1/telemetry/stream` | Protected | Real-Time Server-Sent Events (SSE) stream (`?token=`) |
 | `POST` | `/api/v1/devices/{id}/commands` | Protected | Dispatch downlink hardware actuation command |
-| `GET` | `/api/v1/devices/{id}/commands` | Protected | Query recent downlink command audit trail |
-| `POST` | `/api/v1/devices/{id}/command_ack` | Public / Device Token | Downlink command acknowledgment receipt |
+| `GET` | `/api/v1/devices/{id}/commands` | Protected (Scoped) | Query recent downlink command audit trail |
+| `POST` | `/api/v1/devices/{id}/command_ack` | Device Token (`X-Device-Token`) | Authenticated downlink command acknowledgment receipt |
 | `POST` | `/api/v1/devices/{id}/token` | Protected | Generate / rotate device authentication token |
 | `POST` | `/api/v1/ota/firmware` | Protected | Upload `.bin` firmware binary for OTA distribution |
-| `GET` | `/api/v1/ota/firmware/{file}` | Public / Device Token | Serve compiled firmware binary to edge ESP32 |
+| `GET` | `/api/v1/ota/firmware/{file}` | Protected / Device Token | Serve compiled firmware binary to authenticated edge ESP32 |
 | `POST` | `/api/v1/devices/{id}/ota` | Protected | Trigger wireless Over-The-Air flashing sequence |
 | `GET` | `/api/v1/notifications/channels` | Protected | List alert notification webhook channels |
 | `POST` | `/api/v1/notifications/channels` | Protected | Register Slack, Discord, or generic webhook channel |
@@ -359,7 +368,7 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 | Service | Technology | Port | Purpose |
 |---|---|---|---|
 | **Database** | TimescaleDB (Postgres 16) | `5433` | Time-series hypertables, continuous aggregates, multi-tenancy |
-| **MQTT Broker** | Eclipse Mosquitto 2.0 | `1883`, `9001` | High-throughput telemetry ingestion & downlink commands |
+| **MQTT Broker** | Eclipse Mosquitto 2.1 | `1883`, `9001` | Dynamic Security auth, tenant topic ACLs & LWT |
 | **Redis Cache** | Redis 7 Alpine | `6379` | Sub-millisecond telemetry cache, rate limiting, distributed session state |
 | **Backend API** | Go 1.24 | `8080` | REST API, SSE streaming, downsampler, FCM push, alert dispatcher |
 | **Frontend UI** | React 18 + Vite + Tailwind | `3000` | Cockpit, native TimescaleDB analytics & rollups, device control, FCM |
@@ -424,31 +433,36 @@ npm run dev
 ```
 iot-platform/
 ├── docker-compose.yml             # Single-command orchestration for entire stack
+├── docker-compose.prod.yml        # Production TLS/MQTTS & strict secret overrides
+├── .env.example                   # Environment & security configuration template
 ├── go.mod / go.sum                # Go root module definition
 ├── README.md                      # Comprehensive project guide & documentation
 │
 ├── backend/                       # Go REST API & Ingestion Service
 │   ├── handlers/                  # Route handlers, SSE broker, OTA, alerts, export, FCM
 │   │   ├── export.go              # CSV & JSON streaming data export
-│   │   ├── ota.go                 # Firmware binary server & OTA dispatch
+│   │   ├── ota.go                 # Authenticated firmware binary server & OTA dispatch
 │   │   ├── notifications.go       # Slack, Discord, Webhooks & FCM HTTP v1 push engine
 │   │   ├── sse.go                 # Zero-latency Server-Sent Events broker
-│   │   ├── handlers.go            # Device CRUD, channel linking, downsampling & commands
-│   │   └── handlers_test.go       # Comprehensive unit tests (21 suites)
+│   │   ├── handlers.go            # Provisioning, device CRUD, rules/alarms, commands
+│   │   └── handlers_test.go       # Comprehensive unit tests (50 tests across packages)
 │   ├── redis/                     # Redis L1 high-speed caching & rate limiting client
 │   ├── models/                    # Data transfer objects & models
-│   ├── mqtt/                      # Paho MQTT subscriber & command publisher
+│   ├── mqtt/                      # Paho MQTT subscriber, publisher & DynSec ACL manager
+│   │   ├── subscriber.go          # MQTT client + Dynamic Security JSON control commands
+│   │   └── subscriber_test.go     # Topic parsing & DynSec payload tests
 │   ├── Dockerfile                 # Multi-stage production container
-│   └── main.go                    # Server entry point & auto-reconnect loop
+│   ├── main_test.go               # Production security config validation tests
+│   └── main.go                    # Server entry point, DB pool & auto-reconnect loop
 │
 ├── frontend/                      # React 18 + Vite Management Dashboard
 │   ├── src/
 │   │   ├── components/            # UI components
-│   │   │   ├── AddDeviceModal.jsx     # Dual-tab modal: select existing or register new
+│   │   │   ├── AddDeviceModal.jsx     # 3-tab modal: Existing, Register New, Claim Token
 │   │   │   ├── ChannelsView.jsx       # Groups & channels with linked device badges & unlinking
 │   │   │   ├── DevicesView.jsx        # Device inventory with channel/group tags
 │   │   │   ├── DeviceSelector.jsx     # Live dashboard device selector with channel labels
-│   │   │   ├── DeviceControlPanel.jsx # Two-way relay control, LED, reboot & OTA
+│   │   │   ├── DeviceControlPanel.jsx # Two-way relay, LED, reboot, OTA & token rotation
 │   │   │   ├── MetricGauges.jsx       # Auto-scaling radial gauges with dynamic headroom
 │   │   │   ├── RedisCacheWidget.jsx   # Live Redis hit ratio, memory & 1-click purge
 │   │   │   ├── FCMMobileAlerts.jsx    # Real-time mobile phone push notification management
@@ -456,21 +470,24 @@ iot-platform/
 │   │   │   ├── GuardrailsModal.jsx    # Threshold safety rules & Alert Channels
 │   │   │   ├── UserDashboard.jsx      # Operator cockpit with live SSE push & onboarding
 │   │   │   └── AdminDashboard.jsx     # Supervisory monitoring & user management
-│   │   ├── api.js                 # Unified API client with device update endpoints
+│   │   ├── api.js                 # Unified API client with device & claim endpoints
 │   │   └── App.jsx                # Core application routing
 │   ├── nginx.conf                 # Production Nginx reverse proxy with SSE buffering off
 │   └── Dockerfile                 # Multi-stage production Nginx container
 │
 ├── firmware/                      # Edge Microcontroller Firmware
 │   ├── esp32-dht22/               # PlatformIO C++ firmware project
-│   ├── arduino-ide/               # Standalone Arduino sketches
+│   ├── arduino-ide/               # Arduino IDE sketch + captive portal (esp32_dht22.ino)
 │   └── tools/
-│       └── simulate_nodes.go      # Multi-node simulated sensor CLI
+│       └── simulate_nodes.go      # Multi-node simulated sensor & claim-token CLI
 │
 ├── infra/                         # Infrastructure Configurations
 │   ├── fcm/                       # Google Firebase service account credentials directory
-│   ├── init.sql                   # Hypertables, continuous rollups, triggers, foreign keys
-│   └── mosquitto.conf             # Mosquitto broker configuration
+│   ├── Dockerfile.mosquitto       # Custom Mosquitto image with DynSec entrypoint
+│   ├── init.sql                   # Hypertables, continuous rollups, provisioning_tokens, FKs
+│   ├── mosquitto.conf             # Mosquitto Dynamic Security & listener configuration
+│   ├── mosquitto-entrypoint.sh    # Bootstraps admin & backend DynSec credentials
+│   └── mosquitto-tls.conf.example # Production TLS/MQTTS (8883) Mosquitto template
 │
 └── docs/                          # Architecture & Wiring Documentation
     ├── database_schema.md         # TimescaleDB hypertable schema design

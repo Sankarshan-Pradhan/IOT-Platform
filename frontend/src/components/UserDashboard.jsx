@@ -85,7 +85,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
   // Modals state
   const [isAddDeviceModalOpen, setIsAddDeviceModalOpen] = useState(false);
   const [targetChannelId, setTargetChannelId] = useState('');
-  const [addDeviceInitialMode, setAddDeviceInitialMode] = useState('existing');
+  const [addDeviceInitialMode, setAddDeviceInitialMode] = useState('new');
   const [isAddTenantModalOpen, setIsAddTenantModalOpen] = useState(false);
   const [isAddChannelModalOpen, setIsAddChannelModalOpen] = useState(false);
   const [isGuardrailsOpen, setIsGuardrailsOpen] = useState(false);
@@ -116,6 +116,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
   const [telemetryStats, setTelemetryStats] = useState(null);
   const [isPruning, setIsPruning] = useState(false);
   const [fcmPushAlert, setFcmPushAlert] = useState(null);
+  const [freshDeviceTokens, setFreshDeviceTokens] = useState({});
 
   const handlePruneTelemetry = async () => {
     setIsPruning(true);
@@ -304,6 +305,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
 
       // 3. Fetch Channels for active workspace
       const currentTId = activeTenant?.id || (userTenants && userTenants[0]?.id) || '';
+      let devList = [];
       if (currentTId) {
         const backendChannels = await fetchChannels(currentTId);
         if (Array.isArray(backendChannels)) {
@@ -319,7 +321,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
         if (Array.isArray(backendRules)) setRules(backendRules);
 
         // 5. Fetch Devices for active workspace
-        const devList = await fetchDevices(currentTId);
+        devList = await fetchDevices(currentTId);
         if (Array.isArray(devList)) {
           setDevices(devList);
           if (devList.length > 0) {
@@ -464,13 +466,16 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
         ...newDevice,
         tenant_id: activeTenant?.id || newDevice.tenant_id,
       });
+      if (created?.auth_token && !created.auth_token.includes('••••')) {
+        setFreshDeviceTokens((prev) => ({ ...prev, [created.device_id]: created.auth_token }));
+      }
       setDevices((prev) => [...prev.filter((d) => d.device_id !== created.device_id), created]);
       setSelectedDeviceId(created.device_id);
-      setIsAddDeviceModalOpen(false);
-      setTargetChannelId('');
       await loadUserData();
+      return created;
     } catch (err) {
       alert(`Could not register device: ${err.message}`);
+      throw err;
     }
   };
 
@@ -612,7 +617,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
           channels={channels}
           devices={devices}
           onOpenAddTenant={() => setIsAddTenantModalOpen(true)}
-          onOpenAddDevice={() => setIsAddDeviceModalOpen(true)}
+          onOpenAddDevice={() => handleOpenAddDevice('', 'new')}
           isAdmin={false}
           openAlarmsCount={alarms.filter((a) => a.status === 'OPEN').length}
           onOpenGuardrailsModal={() => setIsGuardrailsOpen(true)}
@@ -751,7 +756,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
                   setShowOnboarding(false);
                   localStorage.setItem('iot_hide_onboarding', 'true');
                 }}
-                onAddDevice={() => setIsAddDeviceModalOpen(true)}
+                onAddDevice={() => handleOpenAddDevice('', 'new')}
               />
 
               {/* Device Selector */}
@@ -879,12 +884,16 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
                   {/* Two-Way Downlink Device Control & Actuation */}
                   <DeviceControlPanel
                     deviceId={selectedDeviceId}
+                    tenantId={activeTenant?.id}
                     activeDeviceName={devices.find((d) => d.device_id === selectedDeviceId)?.name}
-                    authToken={devices.find((d) => d.device_id === selectedDeviceId)?.auth_token}
+                    authToken={freshDeviceTokens[selectedDeviceId] || devices.find((d) => d.device_id === selectedDeviceId)?.auth_token}
+                    onTokenRotated={(devId, newTok) =>
+                      setFreshDeviceTokens((prev) => ({ ...prev, [devId]: newTok }))
+                    }
                   />
                 </>
               ) : (
-                <EmptyDashboardState onAddDevice={() => setIsAddDeviceModalOpen(true)} isAdmin={false} />
+                <EmptyDashboardState onAddDevice={() => handleOpenAddDevice('', 'new')} isAdmin={false} />
               )}
 
               {/* Bottom Workspace Action Bar */}
@@ -910,7 +919,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
                     </button>
                   )}
                   <button
-                    onClick={() => setIsAddDeviceModalOpen(true)}
+                    onClick={() => handleOpenAddDevice('', 'new')}
                     className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold flex items-center gap-1.5 transition shadow-sm"
                   >
                     <Plus className="w-3.5 h-3.5" />

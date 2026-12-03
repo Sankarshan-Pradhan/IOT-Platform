@@ -133,14 +133,14 @@ When TimescaleDB boots for the first time, `init.sql` automatically runs the dat
 
 ---
 
-## 📡 Mosquitto MQTT Configuration (`mosquitto.conf`)
+## 📡 Mosquitto MQTT Configuration (`mosquitto.conf` & Dynamic Security)
 
-The Mosquitto configuration enables high-throughput local communication:
-- **Port**: `1883` bound to all interfaces (`0.0.0.0`) for TCP MQTT.
-- **WebSocket Port**: `9001` for direct browser MQTT connections.
-- **Anonymous Access**: `allow_anonymous true` for rapid local prototyping (can be secured with username/password authentication for production).
-- **Persistence**: Retains MQTT subscriptions across restarts.
-- **LWT & Status Topics**: Dispatches retained state changes on `devices/+/status` and `tenants/+/devices/+/status` when edge microcontrollers disconnect.
+The Mosquitto broker (`iot_mosquitto`, `eclipse-mosquitto:2`) runs with production Dynamic Security enabled:
+- **Port**: `1883` bound to all interfaces (`0.0.0.0`) for TCP MQTT (`8883` TLS template in `mosquitto-tls.conf.example`).
+- **WebSocket Port**: `9001` for WebSocket MQTT connections.
+- **Dynamic Security (`allow_anonymous false`)**: Uses `/usr/lib/mosquitto_dynamic_security.so` bootstrapped by `mosquitto-entrypoint.sh` (`Dockerfile.mosquitto`). Go backend dynamically manages per-device credentials (`<tenant_id>:<device_id>` + `dev_tok_...`) and tenant-scoped topic ACLs via `$CONTROL/dynamic-security/v1`.
+- **Persistence**: Retains Dynamic Security state and subscriptions across restarts under `/mosquitto/data/`.
+- **LWT & Status Topics**: Dispatches retained state changes on `tenants/+/devices/+/status` and `devices/+/status` when edge microcontrollers disconnect.
 
 ---
 
@@ -179,11 +179,8 @@ FCM_SERVER_KEY=
 ### Test Mosquitto Broker Connectivity
 Using Mosquitto CLI tools:
 ```bash
-# In terminal 1 (Subscriber):
-mosquitto_sub -h localhost -p 1883 -t "devices/+/telemetry" -v
-
-# In terminal 2 (Publisher):
-mosquitto_pub -h localhost -p 1883 -t "devices/test-node/telemetry" -m '{"temperature_c": 22.5, "humidity_pct": 50.0}'
+# Test subscriber with authenticated backend/device credentials:
+mosquitto_sub -h localhost -p 1883 -u iot_backend -P "$MQTT_PASSWORD" -t "tenants/+/devices/+/telemetry" -v
 ```
 
 ### Connect to TimescaleDB via psql

@@ -1,0 +1,26 @@
+# Production TLS / MQTTS Reference Configuration for Eclipse Mosquitto 2.x
+# Mount your Let's Encrypt / CA certificates to /mosquitto/certs inside the container.
+per_listener_settings false
+
+# Encrypted MQTT over TLS (MQTTS)
+listener 8883 0.0.0.0
+cafile /mosquitto/certs/ca.crt
+certfile /mosquitto/certs/server.crt
+keyfile /mosquitto/certs/server.key
+tls_version tlsv1.2
+
+# Encrypted WebSocket MQTT (WSS)
+listener 9001 0.0.0.0
+protocol websockets
+cafile /mosquitto/certs/ca.crt
+certfile /mosquitto/certs/server.crt
+keyfile /mosquitto/certs/server.key
+tls_version tlsv1.2
+
+# Dynamic Security Authentication & Per-Tenant/Per-Device ACLs
+allow_anonymous false
+plugin /usr/lib/mosquitto_dynamic_security.so
+plugin_opt_config_file /mosquitto/data/dynamic-security.json
+
+persistence true
+persistence_location /mosquitto/data/

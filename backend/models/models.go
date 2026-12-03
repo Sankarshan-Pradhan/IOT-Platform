@@ -41,10 +41,37 @@ type Device struct {
 	DeviceType      string          `json:"device_type"`
 	Status          string          `json:"status"`
 	AuthToken       string          `json:"auth_token,omitempty"`
+	AuthTokenHash   string          `json:"-"`
 	FirmwareVersion string          `json:"firmware_version,omitempty"`
 	Metadata        json.RawMessage `json:"metadata"`
 	CreatedAt       time.Time       `json:"created_at"`
 	UpdatedAt       time.Time       `json:"updated_at"`
+}
+
+// ProvisioningToken represents a single-use or batch bootstrap token used to claim devices into a workspace
+type ProvisioningToken struct {
+	ID          string    `json:"id"`
+	TokenHash   string    `json:"-"`
+	TokenPrefix string    `json:"token_prefix"`
+	TenantID    string    `json:"tenant_id"`
+	ChannelID   string    `json:"channel_id,omitempty"`
+	DeviceType  string    `json:"device_type"`
+	NamePrefix  string    `json:"name_prefix,omitempty"`
+	MaxUses     int       `json:"max_uses"`
+	UsesCount   int       `json:"uses_count"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	CreatedBy   string    `json:"created_by,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// ClaimDeviceRequest represents a device bootstrap/claim request from hardware
+type ClaimDeviceRequest struct {
+	ClaimToken      string `json:"claim_token"`
+	HardwareID      string `json:"hardware_id,omitempty"`
+	DeviceID        string `json:"device_id,omitempty"`
+	Name            string `json:"name,omitempty"`
+	DeviceType      string `json:"device_type,omitempty"`
+	FirmwareVersion string `json:"firmware_version,omitempty"`
 }
 
 // Firmware represents an OTA firmware binary package for remote flashing

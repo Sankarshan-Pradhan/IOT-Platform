@@ -1,13 +1,18 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"iot-backend/backend/handlers"
@@ -30,12 +35,19 @@ type Config struct {
 	FCMServerKey         string
 	FCMCredentialsFile   string
 	FCMServiceAccountJSON string
-	MQTTBrokerURL        string
-	MQTTClientID         string
-	ServerPort           string
-	AdminAPIKey          string
-	MaxTelemetryRecords  int
-	PruneIntervalSeconds int
+	MQTTBrokerURL         string
+	MQTTClientID          string
+	MQTTUsername          string
+	MQTTPassword          string
+	MQTTDynSecEnabled     bool
+	ServerPort            string
+	AdminAPIKey           string
+	AdminPassword         string
+	JWTSecret             string
+	AppEnv                string
+	CORSAllowedOrigins    string
+	MaxTelemetryRecords   int
+	PruneIntervalSeconds  int
 }
 
 func getEnv(key, defaultVal string) string {
@@ -83,11 +95,81 @@ func loadConfig() Config {
 		FCMServiceAccountJSON: getEnv("FCM_SERVICE_ACCOUNT_JSON", ""),
 		MQTTBrokerURL:        getEnv("MQTT_BROKER_URL", defaultBrokerURL),
 		MQTTClientID:         getEnv("MQTT_CLIENT_ID", "iot-backend-service"),
+		MQTTUsername:         getEnv("MQTT_USERNAME", "admin"),
+		MQTTPassword:         getEnv("MQTT_PASSWORD", "iot_mqtt_admin_2026"),
+		MQTTDynSecEnabled:    !strings.EqualFold(getEnv("MQTT_DYNSEC_ENABLED", "true"), "false"),
 		ServerPort:           getEnv("PORT", "8080"),
 		AdminAPIKey:          getEnv("ADMIN_API_KEY", "iot_admin_secret_key_2026"),
+		AdminPassword:        getEnv("ADMIN_PASSWORD", "admin123"),
+		JWTSecret:            getEnv("JWT_SECRET", "iot_jwt_super_secret_key_2026"),
+		AppEnv:               getEnv("APP_ENV", "development"),
+		CORSAllowedOrigins:   getEnv("CORS_ALLOWED_ORIGINS", "*"),
 		MaxTelemetryRecords:  maxTelemetry,
 		PruneIntervalSeconds: pruneInterval,
 	}
+}
+
+// ValidateProductionSecurity checks for insecure default secrets and enforces strict validation when APP_ENV=production.
+func ValidateProductionSecurity(appEnv, jwtSecret, adminAPIKey, adminPassword, mqttPassword string) error {
+	var weak []string
+	if jwtSecret == "" || jwtSecret == "iot_jwt_super_secret_key_2026" || len(jwtSecret) < 16 {
+		weak = append(weak, "JWT_SECRET")
+	}
+	if adminAPIKey == "" || adminAPIKey == "iot_admin_secret_key_2026" || len(adminAPIKey) < 16 {
+		weak = append(weak, "ADMIN_API_KEY")
+	}
+	if adminPassword == "" || adminPassword == "admin123" || len(adminPassword) < 8 {
+		weak = append(weak, "ADMIN_PASSWORD")
+	}
+	if mqttPassword == "" || mqttPassword == "iot_mqtt_admin_2026" || len(mqttPassword) < 12 {
+		weak = append(weak, "MQTT_PASSWORD")
+	}
+
+	if len(weak) > 0 {
+		msg := fmt.Sprintf("weak or default secrets active: %s", strings.Join(weak, ", "))
+		if strings.EqualFold(strings.TrimSpace(appEnv), "production") {
+			return fmt.Errorf("refusing startup in APP_ENV=production due to %s", msg)
+		}
+		log.Printf("[SECURITY WARNING] %s (override via environment before deploying to production)", msg)
+	}
+	return nil
+}
+
+func corsAndSecurityMiddleware(allowedOrigins string, next http.Handler) http.Handler {
+	allowAll := strings.TrimSpace(allowedOrigins) == "" || strings.TrimSpace(allowedOrigins) == "*"
+	originSet := make(map[string]bool)
+	if !allowAll {
+		for _, o := range strings.Split(allowedOrigins, ",") {
+			trimmed := strings.TrimSpace(o)
+			if trimmed != "" {
+				originSet[trimmed] = true
+			}
+		}
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Security response headers
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+
+		// CORS headers
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if allowAll {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		} else if origin != "" && originSet[origin] {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-API-Key, X-Device-Token, X-Tenant-ID")
+
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func initDB(cfg Config) (*sql.DB, error) {
@@ -101,8 +183,8 @@ func initDB(cfg Config) (*sql.DB, error) {
 		return nil, err
 	}
 
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(5)
+	db.SetMaxOpenConns(20)
+	db.SetMaxIdleConns(10)
 	db.SetConnMaxLifetime(5 * time.Minute)
 
 	if err := db.Ping(); err != nil {
@@ -114,7 +196,10 @@ func initDB(cfg Config) (*sql.DB, error) {
 
 func main() {
 	cfg := loadConfig()
-	log.Println("Starting IoT Backend Service on port 8080...")
+	if err := ValidateProductionSecurity(cfg.AppEnv, cfg.JWTSecret, cfg.AdminAPIKey, cfg.AdminPassword, cfg.MQTTPassword); err != nil {
+		log.Fatalf("[SECURITY FATAL] %v", err)
+	}
+	log.Printf("Starting IoT Backend Service on port %s (env: %s)...", cfg.ServerPort, cfg.AppEnv)
 
 	var db *sql.DB
 	api := handlers.NewAPIHandler(nil, cfg.AdminAPIKey)
@@ -144,8 +229,8 @@ func main() {
 		}
 	}()
 
-	// Decouple MQTT from DB: initialize MQTT service with decoupled ingestion processor
-	mqttSvc := mqtt.NewMQTTService(cfg.MQTTBrokerURL, cfg.MQTTClientID, api)
+	// Decouple MQTT from DB: initialize MQTT service with authenticated broker connection & dynamic security sync
+	mqttSvc := mqtt.NewMQTTServiceWithAuth(cfg.MQTTBrokerURL, cfg.MQTTClientID, cfg.MQTTUsername, cfg.MQTTPassword, cfg.MQTTDynSecEnabled, api)
 	api.SetMQTTPublisher(mqttSvc)
 	if err := mqttSvc.Start(); err != nil {
 		log.Printf("[MQTT] Notice: Broker not yet connected (%s): %v. Auto-reconnect retry loop active.", cfg.MQTTBrokerURL, err)
@@ -256,6 +341,10 @@ func main() {
 	mux.HandleFunc("POST /api/v1/devices/{id}/token", api.AuthMiddleware(api.RegenerateDeviceToken))
 	mux.HandleFunc("DELETE /api/v1/devices/{id}", api.AuthMiddleware(api.DeleteDevice))
 	mux.HandleFunc("POST /api/v1/devices/reset", api.AuthMiddleware(api.ResetDevices))
+	mux.HandleFunc("POST /api/v1/devices/provision-tokens", api.AuthMiddleware(api.CreateProvisioningToken))
+	mux.HandleFunc("GET /api/v1/devices/provision-tokens", api.AuthMiddleware(api.ListProvisioningTokens))
+	mux.HandleFunc("DELETE /api/v1/devices/provision-tokens/{id}", api.AuthMiddleware(api.DeleteProvisioningToken))
+	mux.HandleFunc("POST /api/v1/devices/claim", api.ClaimDevice)
 
 	// Downlink Device Control & Actuation Commands
 	mux.HandleFunc("POST /api/v1/devices/{id}/commands", api.AuthMiddleware(api.SendCommand))
@@ -362,18 +451,33 @@ func main() {
 	addr := ":" + cfg.ServerPort
 	log.Printf("Server listening on %s (Healthcheck: http://localhost:%s/health)", addr, cfg.ServerPort)
 
-	corsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With, X-API-Key")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})
-
-	if err := http.ListenAndServe(addr, corsHandler); err != nil {
-		log.Fatalf("Server stopped: %v", err)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           corsAndSecurityMiddleware(cfg.CORSAllowedOrigins, mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20, // 1 MB
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("Server stopped unexpectedly: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("[SHUTDOWN] Signal received, draining HTTP connections...")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("[SHUTDOWN] HTTP shutdown error: %v", err)
+	}
+	mqttSvc.Stop()
+	if db != nil {
+		_ = db.Close()
+	}
+	log.Println("[SHUTDOWN] Clean shutdown completed.")
 }

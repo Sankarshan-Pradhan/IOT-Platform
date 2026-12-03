@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,15 +34,21 @@ func (h *APIHandler) UploadFirmware(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	version := strings.TrimSpace(r.FormValue("version"))
+	version := sanitizeDeviceID(r.FormValue("version"))
 	if version == "" {
 		version = "1.0.1"
 	}
-	deviceType := strings.TrimSpace(r.FormValue("device_type"))
+	deviceType := sanitizeDeviceID(r.FormValue("device_type"))
 	if deviceType == "" {
-		deviceType = "ESP32"
+		deviceType = "esp32"
 	}
 	description := strings.TrimSpace(r.FormValue("description"))
+
+	baseUploadName := filepath.Base(header.Filename)
+	if !strings.HasSuffix(strings.ToLower(baseUploadName), ".bin") {
+		writeError(w, http.StatusBadRequest, "Only compiled .bin firmware images are permitted")
+		return
+	}
 
 	// Ensure destination directory exists
 	if err := os.MkdirAll(firmwareStorageDir, 0755); err != nil {
@@ -49,7 +56,7 @@ func (h *APIHandler) UploadFirmware(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	safeFilename := fmt.Sprintf("%s_%s_%s", strings.ToLower(deviceType), version, filepath.Base(header.Filename))
+	safeFilename := fmt.Sprintf("%s_%s_%s", strings.ToLower(deviceType), version, baseUploadName)
 	dstPath := filepath.Join(firmwareStorageDir, safeFilename)
 
 	dstFile, err := os.Create(dstPath)
@@ -140,9 +147,45 @@ func (h *APIHandler) ListFirmwares(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *APIHandler) hasValidDeviceToken(rawToken string) bool {
+	tok := strings.TrimSpace(rawToken)
+	if tok == "" {
+		return false
+	}
+	tokHash := hashDeviceToken(tok)
+	if h.isDBReady() {
+		var exists bool
+		err := h.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM devices WHERE auth_token_hash = $1)", tokHash).Scan(&exists)
+		if err == nil && exists {
+			return true
+		}
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, d := range h.memDevices {
+		if d.AuthTokenHash != "" && hmac.Equal([]byte(d.AuthTokenHash), []byte(tokHash)) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetFirmwareBinary handles GET /api/v1/ota/firmware/{filename}
-// Serves raw application/octet-stream binary for direct ESP32 HTTPUpdate flashing.
+// Serves raw application/octet-stream binary for authenticated devices or operators.
 func (h *APIHandler) GetFirmwareBinary(w http.ResponseWriter, r *http.Request) {
+	authorized := h.getCaller(r) != nil
+	if !authorized {
+		devTok := h.extractDeviceToken(r)
+		if devTok == "" {
+			devTok = strings.TrimSpace(r.URL.Query().Get("token"))
+		}
+		authorized = h.hasValidDeviceToken(devTok)
+	}
+	if !authorized {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: valid operator JWT or device auth token required to download firmware")
+		return
+	}
+
 	filename := r.PathValue("filename")
 	if filename == "" {
 		writeError(w, http.StatusBadRequest, "Filename parameter is required")
@@ -187,13 +230,10 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dev, err := h.resolveDevice(id)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "Device not found")
-		return
-	}
-	if caller.Role != "admin" && !h.userOwnsTenant(caller, dev.TenantID) {
-		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to trigger OTA updates for this device")
+	tenantHint := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	dev, code, msg := h.resolveDeviceForCaller(caller, tenantHint, id)
+	if code != http.StatusOK {
+		writeError(w, code, msg)
 		return
 	}
 
@@ -235,9 +275,29 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	checksumSHA := ""
+	targetFilename := filepath.Base(downloadURL)
+	if idx := strings.Index(targetFilename, "?"); idx != -1 {
+		targetFilename = targetFilename[:idx]
+	}
+	if h.isDBReady() {
+		_ = h.DB.QueryRow("SELECT COALESCE(checksum_sha, '') FROM firmware_packages WHERE filename = $1 OR version = $2 ORDER BY created_at DESC LIMIT 1", targetFilename, req.Version).Scan(&checksumSHA)
+	}
+	if checksumSHA == "" {
+		h.mu.RLock()
+		for _, fw := range h.memFirmwares {
+			if fw.Filename == targetFilename || fw.Version == req.Version {
+				checksumSHA = fw.ChecksumSHA
+				break
+			}
+		}
+		h.mu.RUnlock()
+	}
+
 	payloadMap := map[string]interface{}{
-		"url":     downloadURL,
-		"version": req.Version,
+		"url":          downloadURL,
+		"version":      req.Version,
+		"checksum_sha": checksumSHA,
 	}
 	payloadBytes, _ := json.Marshal(payloadMap)
 
@@ -258,10 +318,11 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	h.memCommands[cmdID] = cmd
 	// Pre-update firmware version on device
-	if d, ok := h.memDevices[dev.DeviceID]; ok {
+	k := deviceKey(dev.TenantID, dev.DeviceID)
+	if d, ok := h.memDevices[k]; ok {
 		d.FirmwareVersion = fmt.Sprintf("%s (flashing...)", req.Version)
 		d.UpdatedAt = now
-		h.memDevices[dev.DeviceID] = d
+		h.memDevices[k] = d
 	}
 	h.mu.Unlock()
 
@@ -271,8 +332,8 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8);
 		`, cmd.ID, cmd.DeviceID, cmd.TenantID, cmd.Action, cmd.Payload, cmd.Status, cmd.Response, cmd.SentAt)
 
-		_, _ = h.DB.Exec("UPDATE devices SET firmware_version = $1, updated_at = NOW() WHERE device_id = $2 OR id::text = $2",
-			fmt.Sprintf("%s (flashing...)", req.Version), dev.DeviceID)
+		_, _ = h.DB.Exec("UPDATE devices SET firmware_version = $1, updated_at = NOW() WHERE tenant_id::text = $2 AND (device_id = $3 OR id::text = $3)",
+			fmt.Sprintf("%s (flashing...)", req.Version), dev.TenantID, dev.DeviceID)
 	}
 
 	// Dispatch downlink via MQTT
@@ -288,7 +349,11 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 			"payload":    payloadMap,
 			"timestamp":  now.Unix(),
 		})
-		_ = pub.PublishCommand(dev.DeviceID, mqttPayload)
+		if tenantPub, ok := pub.(TenantMQTTPublisher); ok {
+			_ = tenantPub.PublishCommandForTenant(dev.TenantID, dev.DeviceID, mqttPayload)
+		} else {
+			_ = pub.PublishCommand(dev.DeviceID, mqttPayload)
+		}
 	}
 
 	if h.sseBroker != nil {

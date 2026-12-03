@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,6 +32,22 @@ type MQTTPublisher interface {
 	PublishCommand(deviceID string, cmdPayload []byte) error
 }
 
+// TenantMQTTPublisher extends MQTTPublisher with tenant-scoped command topics
+type TenantMQTTPublisher interface {
+	PublishCommandForTenant(tenantID, deviceID string, cmdPayload []byte) error
+}
+
+// MQTTProvisioner syncs per-device MQTT credentials and topic ACLs to the broker.
+type MQTTProvisioner interface {
+	SyncDeviceCredentials(tenantID, deviceID, authToken string) error
+	RevokeDeviceCredentials(tenantID, deviceID string) error
+}
+
+type cachedRulesEntry struct {
+	rules     []models.Rule
+	fetchedAt time.Time
+}
+
 type APIHandler struct {
 	DB            *sql.DB
 	AdminAPIKey   string
@@ -41,9 +58,11 @@ type APIHandler struct {
 	memTenants    map[string]models.Tenant
 	memChannels   map[string]models.Channel
 	memDevices    map[string]models.Device
+	memProvTokens map[string]models.ProvisioningToken
 	memLatest     map[string]models.LatestTelemetry
 	memHistory    map[string][]models.TelemetryRecord
 	memRules      map[string]models.Rule
+	memRuleCache  map[string]cachedRulesEntry
 	memAlarms     map[string]models.Alarm
 	memUsers      map[string]models.User
 	memCommands   map[string]models.DeviceCommand
@@ -60,8 +79,10 @@ type APIHandler struct {
 	fcmTokenExpiry        time.Time
 	fcmProjectID          string
 	maxTelemetryRecords   int
-	pruneIntervalSec        int
-	loginLimiter            *ipRateLimiter
+	pruneIntervalSec      int
+	allowAutoProvision    bool
+	loginLimiter          *ipRateLimiter
+	claimLimiter          *ipRateLimiter
 }
 
 type ipRateLimiter struct {
@@ -189,9 +210,10 @@ func NewAPIHandler(db *sql.DB, adminAPIKey string) *APIHandler {
 				UpdatedAt:   now,
 			},
 		},
-		memDevices: make(map[string]models.Device),
-		memLatest:  make(map[string]models.LatestTelemetry),
-		memHistory: make(map[string][]models.TelemetryRecord),
+		memDevices:    make(map[string]models.Device),
+		memProvTokens: make(map[string]models.ProvisioningToken),
+		memLatest:     make(map[string]models.LatestTelemetry),
+		memHistory:    make(map[string][]models.TelemetryRecord),
 		memRules: map[string]models.Rule{
 			"rule-temp-overheat": {
 				ID:          "rule-temp-overheat",
@@ -207,7 +229,8 @@ func NewAPIHandler(db *sql.DB, adminAPIKey string) *APIHandler {
 				UpdatedAt:   now,
 			},
 		},
-		memAlarms: make(map[string]models.Alarm),
+		memRuleCache: make(map[string]cachedRulesEntry),
+		memAlarms:    make(map[string]models.Alarm),
 		memUsers: map[string]models.User{
 			"usr-admin-system-001": adminUserObj,
 		},
@@ -219,7 +242,9 @@ func NewAPIHandler(db *sql.DB, adminAPIKey string) *APIHandler {
 		fcmServerKey:            os.Getenv("FCM_SERVER_KEY"),
 		maxTelemetryRecords:     10000,
 		pruneIntervalSec:        30,
+		allowAutoProvision:      strings.EqualFold(os.Getenv("ALLOW_AUTO_PROVISION"), "true"),
 		loginLimiter:            newIPRateLimiter(20, 1*time.Minute),
+		claimLimiter:            newIPRateLimiter(30, 1*time.Minute),
 	}
 
 	if envMax := os.Getenv("MAX_TELEMETRY_RECORDS"); envMax != "" {
@@ -238,6 +263,40 @@ func NewAPIHandler(db *sql.DB, adminAPIKey string) *APIHandler {
 	}
 
 	return h
+}
+
+func (h *APIHandler) SetAutoProvision(enabled bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.allowAutoProvision = enabled
+}
+
+func (h *APIHandler) isAutoProvisionEnabled() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.allowAutoProvision
+}
+
+func (h *APIHandler) syncDeviceMQTTCredentials(tenantID, deviceID, rawToken string) {
+	h.mu.RLock()
+	pub := h.mqttPub
+	h.mu.RUnlock()
+	if prov, ok := pub.(MQTTProvisioner); ok && rawToken != "" {
+		if err := prov.SyncDeviceCredentials(tenantID, deviceID, rawToken); err != nil {
+			log.Printf("[MQTT DYNSEC] Failed syncing credentials for %s/%s: %v", tenantID, deviceID, err)
+		}
+	}
+}
+
+func (h *APIHandler) revokeDeviceMQTTCredentials(tenantID, deviceID string) {
+	h.mu.RLock()
+	pub := h.mqttPub
+	h.mu.RUnlock()
+	if prov, ok := pub.(MQTTProvisioner); ok {
+		if err := prov.RevokeDeviceCredentials(tenantID, deviceID); err != nil {
+			log.Printf("[MQTT DYNSEC] Failed revoking credentials for %s/%s: %v", tenantID, deviceID, err)
+		}
+	}
 }
 
 func (h *APIHandler) SetMQTTPublisher(pub MQTTPublisher) {
@@ -341,7 +400,26 @@ func (h *APIHandler) ensureSchemaMigrations() {
 		ALTER TABLE tenants ADD COLUMN IF NOT EXISTS owner_email VARCHAR(128);
 
 		ALTER TABLE devices ADD COLUMN IF NOT EXISTS auth_token VARCHAR(128);
+		ALTER TABLE devices ADD COLUMN IF NOT EXISTS auth_token_hash VARCHAR(128);
 		ALTER TABLE devices ADD COLUMN IF NOT EXISTS firmware_version VARCHAR(64) DEFAULT 'v1.0.0';
+		CREATE INDEX IF NOT EXISTS idx_devices_auth_token_hash ON devices(auth_token_hash);
+
+		CREATE TABLE IF NOT EXISTS provisioning_tokens (
+			id VARCHAR(64) PRIMARY KEY,
+			token_hash VARCHAR(128) NOT NULL UNIQUE,
+			token_prefix VARCHAR(32) NOT NULL,
+			tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+			channel_id VARCHAR(100) REFERENCES channels(id) ON DELETE SET NULL,
+			device_type VARCHAR(100) NOT NULL DEFAULT 'ESP32 + DHT22',
+			name_prefix VARCHAR(128) DEFAULT 'ESP32 Sensor',
+			max_uses INTEGER NOT NULL DEFAULT 1,
+			uses_count INTEGER NOT NULL DEFAULT 0,
+			expires_at TIMESTAMPTZ NOT NULL,
+			created_by VARCHAR(64),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_provisioning_tokens_tenant ON provisioning_tokens(tenant_id);
+		CREATE INDEX IF NOT EXISTS idx_provisioning_tokens_hash ON provisioning_tokens(token_hash);
 
 		CREATE INDEX IF NOT EXISTS idx_telemetry_time_created ON telemetry (time DESC, created_at DESC);
 
@@ -635,36 +713,111 @@ func (h *APIHandler) getUserTenantIDs(caller *models.JWTClaims) []string {
 	return ids
 }
 
-// resolveDevice finds a device by either internal UUID or business device_id
-func (h *APIHandler) resolveDevice(identifier string) (*models.Device, error) {
-	if h.isDBReady() {
-		query := `
-			SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status, metadata, created_at, updated_at
-			FROM devices
-			WHERE id::text = $1 OR device_id = $1
-			LIMIT 1;
-		`
-		var d models.Device
-		var metadataBytes []byte
+func deviceKey(tenantID, deviceID string) string {
+	t := strings.TrimSpace(tenantID)
+	if t == "" {
+		t = "a0000000-0000-0000-0000-000000000001"
+	}
+	return t + "::" + strings.TrimSpace(deviceID)
+}
 
-		err := h.DB.QueryRow(query, identifier).Scan(
-			&d.ID, &d.TenantID, &d.ChannelID, &d.DeviceID, &d.Name, &d.DeviceType, &d.Status,
-			&metadataBytes, &d.CreatedAt, &d.UpdatedAt,
-		)
-		if err == nil {
-			d.Metadata = json.RawMessage(metadataBytes)
-			return &d, nil
+func hashDeviceToken(token string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(token)))
+	return hex.EncodeToString(sum[:])
+}
+
+func maskDeviceToken(token string) string {
+	t := strings.TrimSpace(token)
+	if t == "" {
+		return ""
+	}
+	if strings.Contains(t, "••••") {
+		return t
+	}
+	if len(t) <= 12 {
+		return "••••"
+	}
+	return t[:8] + "••••" + t[len(t)-4:]
+}
+
+func sanitizeDeviceID(raw string) string {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else if r == ' ' || r == ':' || r == '.' {
+			b.WriteRune('-')
+		}
+	}
+	res := strings.Trim(b.String(), "-")
+	if len(res) > 96 {
+		res = res[:96]
+	}
+	return res
+}
+
+func (h *APIHandler) tenantExists(tenantID string) bool {
+	if tenantID == "" {
+		return false
+	}
+	if h.isDBReady() {
+		var exists bool
+		err := h.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM tenants WHERE id::text = $1 OR slug = $1)", tenantID).Scan(&exists)
+		if err == nil && exists {
+			return true
+		}
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if _, ok := h.memTenants[tenantID]; ok {
+		return true
+	}
+	for _, t := range h.memTenants {
+		if t.Slug == tenantID {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveDeviceForTenant finds a device strictly within a tenant (if tenantID != "")
+func (h *APIHandler) resolveDeviceForTenant(tenantID, identifier string) (*models.Device, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	identifier = strings.TrimSpace(identifier)
+	if identifier == "" {
+		return nil, sql.ErrNoRows
+	}
+
+	if h.isDBReady() {
+		var row *sql.Row
+		if tenantID != "" {
+			query := `
+				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
+				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       metadata, created_at, updated_at
+				FROM devices
+				WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2)
+				LIMIT 1;
+			`
+			row = h.DB.QueryRow(query, tenantID, identifier)
+		} else {
+			query := `
+				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
+				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       metadata, created_at, updated_at
+				FROM devices
+				WHERE id::text = $1 OR device_id = $1
+				LIMIT 1;
+			`
+			row = h.DB.QueryRow(query, identifier)
 		}
 
-		// Fallback query without channel_id in case column does not exist yet
-		fallbackQuery := `
-			SELECT id, tenant_id, device_id, name, device_type, status, metadata, created_at, updated_at
-			FROM devices
-			WHERE id::text = $1 OR device_id = $1
-			LIMIT 1;
-		`
-		err = h.DB.QueryRow(fallbackQuery, identifier).Scan(
-			&d.ID, &d.TenantID, &d.DeviceID, &d.Name, &d.DeviceType, &d.Status,
+		var d models.Device
+		var metadataBytes []byte
+		err := row.Scan(
+			&d.ID, &d.TenantID, &d.ChannelID, &d.DeviceID, &d.Name, &d.DeviceType, &d.Status,
+			&d.AuthToken, &d.AuthTokenHash, &d.FirmwareVersion,
 			&metadataBytes, &d.CreatedAt, &d.UpdatedAt,
 		)
 		if err == nil {
@@ -676,11 +829,60 @@ func (h *APIHandler) resolveDevice(identifier string) (*models.Device, error) {
 	// In-memory fallback
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if d, ok := h.memDevices[identifier]; ok {
-		return &d, nil
+	if tenantID != "" {
+		if d, ok := h.memDevices[deviceKey(tenantID, identifier)]; ok {
+			return &d, nil
+		}
+	}
+	for _, d := range h.memDevices {
+		if tenantID != "" && d.TenantID != tenantID {
+			continue
+		}
+		if d.DeviceID == identifier || d.ID == identifier {
+			dc := d
+			return &dc, nil
+		}
 	}
 
 	return nil, sql.ErrNoRows
+}
+
+// resolveDeviceForCaller resolves a device scoped to caller's authorized workspaces first, preventing cross-tenant collisions.
+func (h *APIHandler) resolveDeviceForCaller(caller *models.JWTClaims, tenantHint, identifier string) (*models.Device, int, string) {
+	if tenantHint != "" {
+		if caller != nil && caller.Role != "admin" && !h.userOwnsTenant(caller, tenantHint) {
+			return nil, http.StatusForbidden, "Forbidden: you do not have permission to access devices in this workspace"
+		}
+		dev, err := h.resolveDeviceForTenant(tenantHint, identifier)
+		if err != nil {
+			return nil, http.StatusNotFound, "Device not found"
+		}
+		return dev, http.StatusOK, ""
+	}
+
+	if caller != nil && caller.Role != "admin" {
+		for _, tid := range h.getUserTenantIDs(caller) {
+			if dev, err := h.resolveDeviceForTenant(tid, identifier); err == nil {
+				return dev, http.StatusOK, ""
+			}
+		}
+		// Check if device exists in another tenant to enforce explicit 403 BOLA response
+		if _, err := h.resolveDeviceForTenant("", identifier); err == nil {
+			return nil, http.StatusForbidden, "Forbidden: you do not have permission to access this device"
+		}
+		return nil, http.StatusNotFound, "Device not found"
+	}
+
+	dev, err := h.resolveDeviceForTenant("", identifier)
+	if err != nil {
+		return nil, http.StatusNotFound, "Device not found"
+	}
+	return dev, http.StatusOK, ""
+}
+
+// resolveDevice finds a device by either internal UUID or business device_id
+func (h *APIHandler) resolveDevice(identifier string) (*models.Device, error) {
+	return h.resolveDeviceForTenant("", identifier)
 }
 
 // GetTenants handles GET /api/v1/tenants
@@ -872,6 +1074,119 @@ func (h *APIHandler) CreateTenant(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// resolveTenantID resolves either a tenant UUID or slug to the canonical tenant ID.
+func (h *APIHandler) resolveTenantID(identifier string) string {
+	id := strings.TrimSpace(identifier)
+	if id == "" {
+		return ""
+	}
+	if h.isDBReady() {
+		var canonical string
+		if err := h.DB.QueryRow("SELECT id::text FROM tenants WHERE id::text = $1 OR slug = $1 LIMIT 1", id).Scan(&canonical); err == nil && canonical != "" {
+			return canonical
+		}
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if _, ok := h.memTenants[id]; ok {
+		return id
+	}
+	for tid, t := range h.memTenants {
+		if t.Slug == id {
+			return tid
+		}
+	}
+	return id
+}
+
+// cleanupTenantResources removes all in-memory state for a tenant and revokes MQTT credentials for its devices.
+func (h *APIHandler) cleanupTenantResources(tenantID string) {
+	if tenantID == "" {
+		return
+	}
+
+	deviceIDs := make(map[string]struct{})
+	if h.isDBReady() {
+		rows, err := h.DB.Query("SELECT device_id FROM devices WHERE tenant_id::text = $1", tenantID)
+		if err == nil {
+			for rows.Next() {
+				var devID string
+				if scanErr := rows.Scan(&devID); scanErr == nil && devID != "" {
+					deviceIDs[devID] = struct{}{}
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
+	h.mu.Lock()
+	delete(h.memTenants, tenantID)
+
+	for k, dev := range h.memDevices {
+		if dev.TenantID == tenantID {
+			if dev.DeviceID != "" {
+				deviceIDs[dev.DeviceID] = struct{}{}
+			}
+			delete(h.memDevices, k)
+			delete(h.memLatest, k)
+			delete(h.memHistory, k)
+		}
+	}
+	for k, lt := range h.memLatest {
+		if lt.TenantID == tenantID {
+			delete(h.memLatest, k)
+		}
+	}
+	for k, recs := range h.memHistory {
+		if len(recs) > 0 && recs[0].TenantID == tenantID {
+			delete(h.memHistory, k)
+		}
+	}
+	for chanID, ch := range h.memChannels {
+		if ch.TenantID == tenantID {
+			delete(h.memChannels, chanID)
+		}
+	}
+	for ruleID, r := range h.memRules {
+		if r.TenantID == tenantID {
+			delete(h.memRules, ruleID)
+		}
+	}
+	if h.memRuleCache != nil {
+		delete(h.memRuleCache, tenantID)
+	}
+	for alarmKey, al := range h.memAlarms {
+		if al.TenantID == tenantID {
+			delete(h.memAlarms, alarmKey)
+		}
+	}
+	for ptID, pt := range h.memProvTokens {
+		if pt.TenantID == tenantID {
+			delete(h.memProvTokens, ptID)
+		}
+	}
+	for ncID, nc := range h.memNotificationChannels {
+		if nc.TenantID == tenantID {
+			delete(h.memNotificationChannels, ncID)
+		}
+	}
+	for tokID, tok := range h.memFCMTokens {
+		if tok.TenantID == tenantID {
+			delete(h.memFCMTokens, tokID)
+		}
+	}
+	for cmdID, cmd := range h.memCommands {
+		if cmd.TenantID == tenantID {
+			delete(h.memCommands, cmdID)
+		}
+	}
+	h.mu.Unlock()
+
+	for devID := range deviceIDs {
+		h.revokeDeviceMQTTCredentials(tenantID, devID)
+	}
+}
+
 // DeleteTenant handles DELETE /api/v1/tenants/{id}
 func (h *APIHandler) DeleteTenant(w http.ResponseWriter, r *http.Request) {
 	caller := h.getCaller(r)
@@ -879,15 +1194,16 @@ func (h *APIHandler) DeleteTenant(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
 		return
 	}
-	id := r.PathValue("id")
-	if id == "" {
+	rawID := strings.TrimSpace(r.PathValue("id"))
+	if rawID == "" {
 		writeError(w, http.StatusBadRequest, "Tenant ID is required in URL path")
 		return
 	}
+	id := h.resolveTenantID(rawID)
 
 	// Permission guard: regular users can only delete their own workspaces
 	if caller.Role != "admin" {
-		if id == "a0000000-0000-0000-0000-000000000001" || id == "default-org" {
+		if id == "a0000000-0000-0000-0000-000000000001" || rawID == "default-org" {
 			writeError(w, http.StatusForbidden, "Forbidden: default organization workspace cannot be deleted")
 			return
 		}
@@ -897,26 +1213,10 @@ func (h *APIHandler) DeleteTenant(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	h.mu.Lock()
-	delete(h.memTenants, id)
-
-	for devId, dev := range h.memDevices {
-		if dev.TenantID == id {
-			delete(h.memDevices, devId)
-			delete(h.memLatest, devId)
-			delete(h.memHistory, devId)
-		}
-	}
-
-	for chanId, ch := range h.memChannels {
-		if ch.TenantID == id {
-			delete(h.memChannels, chanId)
-		}
-	}
-	h.mu.Unlock()
+	h.cleanupTenantResources(id)
 
 	if h.isDBReady() {
-		_, _ = h.DB.Exec("DELETE FROM tenants WHERE id::text = $1 OR slug = $1", id)
+		_, _ = h.DB.Exec("DELETE FROM tenants WHERE id::text = $1 OR slug = $2", id, rawID)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -1027,7 +1327,7 @@ func (h *APIHandler) GetChannels(w http.ResponseWriter, r *http.Request) {
 		}
 		count := 0
 		for _, dev := range h.memDevices {
-			if dev.ChannelID == ch.ID {
+			if dev.ChannelID == ch.ID && dev.TenantID == ch.TenantID {
 				count++
 			}
 		}
@@ -1215,16 +1515,20 @@ func (h *APIHandler) CreateDevice(w http.ResponseWriter, r *http.Request) {
 		d.DeviceType = "ESP32 + DHT22"
 	}
 	if d.Status == "" {
-		d.Status = "online"
+		d.Status = "offline"
 	}
 	if d.FirmwareVersion == "" {
 		d.FirmwareVersion = "v1.0.0"
 	}
-	if d.AuthToken == "" {
+	rawAuthToken := strings.TrimSpace(d.AuthToken)
+	if rawAuthToken == "" {
 		tokenBytes := make([]byte, 16)
 		_, _ = rand.Read(tokenBytes)
-		d.AuthToken = fmt.Sprintf("dev_tok_%x", tokenBytes)
+		rawAuthToken = fmt.Sprintf("dev_tok_%x", tokenBytes)
 	}
+	d.AuthTokenHash = hashDeviceToken(rawAuthToken)
+	maskedToken := maskDeviceToken(rawAuthToken)
+	d.AuthToken = maskedToken
 	if len(d.Metadata) == 0 {
 		d.Metadata = json.RawMessage("{}")
 	}
@@ -1233,53 +1537,63 @@ func (h *APIHandler) CreateDevice(w http.ResponseWriter, r *http.Request) {
 	d.CreatedAt = now
 	d.UpdatedAt = now
 
-	// Save to DB
+	// Save to DB (store masked hint + cryptographic hash; raw token returned once below)
 	if h.isDBReady() {
 		if d.ChannelID != "" {
 			query := `
-				INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, firmware_version, metadata, created_at, updated_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+				INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, auth_token_hash, firmware_version, metadata, created_at, updated_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 				ON CONFLICT (tenant_id, device_id) DO UPDATE SET
 					name = EXCLUDED.name,
 					device_type = EXCLUDED.device_type,
 					channel_id = EXCLUDED.channel_id,
 					status = EXCLUDED.status,
+					auth_token = EXCLUDED.auth_token,
+					auth_token_hash = EXCLUDED.auth_token_hash,
 					updated_at = NOW();
 			`
-			_, err := h.DB.Exec(query, d.TenantID, d.ChannelID, d.DeviceID, d.Name, d.DeviceType, d.Status, d.AuthToken, d.FirmwareVersion, string(d.Metadata), now, now)
+			_, err := h.DB.Exec(query, d.TenantID, d.ChannelID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.FirmwareVersion, string(d.Metadata), now, now)
 			if err != nil {
 				log.Printf("[DB] Error inserting device with channel: %v, attempting fallback without channel", err)
 				fallbackQuery := `
-					INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, firmware_version, metadata, created_at, updated_at)
-					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+					INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash, firmware_version, metadata, created_at, updated_at)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 					ON CONFLICT (tenant_id, device_id) DO UPDATE SET
 						name = EXCLUDED.name,
 						device_type = EXCLUDED.device_type,
 						status = EXCLUDED.status,
+						auth_token = EXCLUDED.auth_token,
+						auth_token_hash = EXCLUDED.auth_token_hash,
 						updated_at = NOW();
 				`
-				_, _ = h.DB.Exec(fallbackQuery, d.TenantID, d.DeviceID, d.Name, d.DeviceType, d.Status, d.AuthToken, d.FirmwareVersion, string(d.Metadata), now, now)
+				_, _ = h.DB.Exec(fallbackQuery, d.TenantID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.FirmwareVersion, string(d.Metadata), now, now)
 			}
 		} else {
 			query := `
-				INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, firmware_version, metadata, created_at, updated_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+				INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash, firmware_version, metadata, created_at, updated_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 				ON CONFLICT (tenant_id, device_id) DO UPDATE SET
 					name = EXCLUDED.name,
 					device_type = EXCLUDED.device_type,
 					status = EXCLUDED.status,
+					auth_token = EXCLUDED.auth_token,
+					auth_token_hash = EXCLUDED.auth_token_hash,
 					updated_at = NOW();
 			`
-			_, _ = h.DB.Exec(query, d.TenantID, d.DeviceID, d.Name, d.DeviceType, d.Status, d.AuthToken, d.FirmwareVersion, string(d.Metadata), now, now)
+			_, _ = h.DB.Exec(query, d.TenantID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.FirmwareVersion, string(d.Metadata), now, now)
 		}
 	}
 
-	// Save to in-memory map
+	// Save to in-memory map keyed by tenant+device
 	h.mu.Lock()
-	h.memDevices[d.DeviceID] = d
+	h.memDevices[deviceKey(d.TenantID, d.DeviceID)] = d
 	h.mu.Unlock()
 
-	writeJSON(w, http.StatusCreated, d)
+	h.syncDeviceMQTTCredentials(d.TenantID, d.DeviceID, rawAuthToken)
+
+	respDevice := d
+	respDevice.AuthToken = rawAuthToken
+	writeJSON(w, http.StatusCreated, respDevice)
 }
 
 // UpdateDevice handles PATCH /api/v1/devices/{id} and PUT /api/v1/devices/{id}
@@ -1296,13 +1610,10 @@ func (h *APIHandler) UpdateDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dev, err := h.resolveDevice(id)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "Device not found")
-		return
-	}
-	if caller.Role != "admin" && !h.userOwnsTenant(caller, dev.TenantID) {
-		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to update this device")
+	tenantHint := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	dev, code, msg := h.resolveDeviceForCaller(caller, tenantHint, id)
+	if code != http.StatusOK {
+		writeError(w, code, msg)
 		return
 	}
 
@@ -1326,14 +1637,14 @@ func (h *APIHandler) UpdateDevice(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 
-	// Update DB
+	// Update DB scoped to resolved tenant
 	if h.isDBReady() {
 		if req.ChannelID != nil {
 			trimmedChannelID := strings.TrimSpace(*req.ChannelID)
 			if trimmedChannelID == "" {
-				_, err = h.DB.Exec("UPDATE devices SET channel_id = NULL, updated_at = $2 WHERE id::text = $1 OR device_id = $1", id, now)
+				_, err = h.DB.Exec("UPDATE devices SET channel_id = NULL, updated_at = $3 WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2)", dev.TenantID, dev.DeviceID, now)
 			} else {
-				_, err = h.DB.Exec("UPDATE devices SET channel_id = $2, updated_at = $3 WHERE id::text = $1 OR device_id = $1", id, trimmedChannelID, now)
+				_, err = h.DB.Exec("UPDATE devices SET channel_id = $3, updated_at = $4 WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2)", dev.TenantID, dev.DeviceID, trimmedChannelID, now)
 			}
 			if err != nil {
 				log.Printf("[DB] Error updating device channel_id: %v", err)
@@ -1341,37 +1652,58 @@ func (h *APIHandler) UpdateDevice(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-			_, _ = h.DB.Exec("UPDATE devices SET name = $2, updated_at = $3 WHERE id::text = $1 OR device_id = $1", id, strings.TrimSpace(*req.Name), now)
+			_, _ = h.DB.Exec("UPDATE devices SET name = $3, updated_at = $4 WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2)", dev.TenantID, dev.DeviceID, strings.TrimSpace(*req.Name), now)
 		}
 		if req.DeviceType != nil && strings.TrimSpace(*req.DeviceType) != "" {
-			_, _ = h.DB.Exec("UPDATE devices SET device_type = $2, updated_at = $3 WHERE id::text = $1 OR device_id = $1", id, strings.TrimSpace(*req.DeviceType), now)
+			_, _ = h.DB.Exec("UPDATE devices SET device_type = $3, updated_at = $4 WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2)", dev.TenantID, dev.DeviceID, strings.TrimSpace(*req.DeviceType), now)
 		}
 		if req.Status != nil && strings.TrimSpace(*req.Status) != "" {
-			_, _ = h.DB.Exec("UPDATE devices SET status = $2, updated_at = $3 WHERE id::text = $1 OR device_id = $1", id, strings.TrimSpace(*req.Status), now)
+			_, _ = h.DB.Exec("UPDATE devices SET status = $3, updated_at = $4 WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2)", dev.TenantID, dev.DeviceID, strings.TrimSpace(*req.Status), now)
 		}
 	}
 
 	// Update in-memory map
 	h.mu.Lock()
 	var updatedDev *models.Device
-	for k, dev := range h.memDevices {
-		if k == id || dev.ID == id || dev.DeviceID == id {
-			if req.ChannelID != nil {
-				dev.ChannelID = strings.TrimSpace(*req.ChannelID)
+	targetKey := deviceKey(dev.TenantID, dev.DeviceID)
+	if memDev, exists := h.memDevices[targetKey]; exists {
+		if req.ChannelID != nil {
+			memDev.ChannelID = strings.TrimSpace(*req.ChannelID)
+		}
+		if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+			memDev.Name = strings.TrimSpace(*req.Name)
+		}
+		if req.DeviceType != nil && strings.TrimSpace(*req.DeviceType) != "" {
+			memDev.DeviceType = strings.TrimSpace(*req.DeviceType)
+		}
+		if req.Status != nil && strings.TrimSpace(*req.Status) != "" {
+			memDev.Status = strings.TrimSpace(*req.Status)
+		}
+		memDev.UpdatedAt = now
+		memDev.AuthToken = maskDeviceToken(memDev.AuthToken)
+		h.memDevices[targetKey] = memDev
+		updatedDev = &memDev
+	} else {
+		for k, memDev := range h.memDevices {
+			if memDev.TenantID == dev.TenantID && (memDev.ID == dev.ID || memDev.DeviceID == dev.DeviceID) {
+				if req.ChannelID != nil {
+					memDev.ChannelID = strings.TrimSpace(*req.ChannelID)
+				}
+				if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
+					memDev.Name = strings.TrimSpace(*req.Name)
+				}
+				if req.DeviceType != nil && strings.TrimSpace(*req.DeviceType) != "" {
+					memDev.DeviceType = strings.TrimSpace(*req.DeviceType)
+				}
+				if req.Status != nil && strings.TrimSpace(*req.Status) != "" {
+					memDev.Status = strings.TrimSpace(*req.Status)
+				}
+				memDev.UpdatedAt = now
+				memDev.AuthToken = maskDeviceToken(memDev.AuthToken)
+				h.memDevices[k] = memDev
+				updatedDev = &memDev
+				break
 			}
-			if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
-				dev.Name = strings.TrimSpace(*req.Name)
-			}
-			if req.DeviceType != nil && strings.TrimSpace(*req.DeviceType) != "" {
-				dev.DeviceType = strings.TrimSpace(*req.DeviceType)
-			}
-			if req.Status != nil && strings.TrimSpace(*req.Status) != "" {
-				dev.Status = strings.TrimSpace(*req.Status)
-			}
-			dev.UpdatedAt = now
-			h.memDevices[k] = dev
-			updatedDev = &dev
-			break
 		}
 	}
 	h.mu.Unlock()
@@ -1382,16 +1714,17 @@ func (h *APIHandler) UpdateDevice(w http.ResponseWriter, r *http.Request) {
 			var d models.Device
 			var metadataBytes []byte
 			query := `SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status, 
-			                 COALESCE(auth_token, ''), COALESCE(firmware_version, 'v1.0.0'), metadata, created_at, updated_at
-			          FROM devices WHERE id::text = $1 OR device_id = $1 LIMIT 1;`
-			err = h.DB.QueryRow(query, id).Scan(
+			                 COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(firmware_version, 'v1.0.0'), metadata, created_at, updated_at
+			          FROM devices WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2) LIMIT 1;`
+			err = h.DB.QueryRow(query, dev.TenantID, dev.DeviceID).Scan(
 				&d.ID, &d.TenantID, &d.ChannelID, &d.DeviceID, &d.Name, &d.DeviceType, &d.Status,
-				&d.AuthToken, &d.FirmwareVersion, &metadataBytes, &d.CreatedAt, &d.UpdatedAt,
+				&d.AuthToken, &d.AuthTokenHash, &d.FirmwareVersion, &metadataBytes, &d.CreatedAt, &d.UpdatedAt,
 			)
 			if err == nil {
 				d.Metadata = json.RawMessage(metadataBytes)
+				d.AuthToken = maskDeviceToken(d.AuthToken)
 				h.mu.Lock()
-				h.memDevices[d.DeviceID] = d
+				h.memDevices[deviceKey(d.TenantID, d.DeviceID)] = d
 				h.mu.Unlock()
 				updatedDev = &d
 			}
@@ -1499,6 +1832,7 @@ func (h *APIHandler) GetDevices(w http.ResponseWriter, r *http.Request) {
 					&metadataBytes, &d.CreatedAt, &d.UpdatedAt,
 				); err == nil {
 					d.Metadata = json.RawMessage(metadataBytes)
+					d.AuthToken = maskDeviceToken(d.AuthToken)
 					devices = append(devices, d)
 				}
 			}
@@ -1530,7 +1864,9 @@ func (h *APIHandler) GetDevices(w http.ResponseWriter, r *http.Request) {
 		if status != "" && d.Status != status {
 			continue
 		}
-		devices = append(devices, d)
+		dc := d
+		dc.AuthToken = maskDeviceToken(dc.AuthToken)
+		devices = append(devices, dc)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -1552,10 +1888,15 @@ func (h *APIHandler) GetLatestTelemetry(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	device, err := h.resolveDevice(id)
-	if err == nil && caller.Role != "admin" && !h.userOwnsTenant(caller, device.TenantID) {
-		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to view telemetry for this device")
+	tenantHint := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	device, code, msg := h.resolveDeviceForCaller(caller, tenantHint, id)
+	if code == http.StatusForbidden {
+		writeError(w, code, msg)
 		return
+	}
+	var err error
+	if code != http.StatusOK {
+		err = sql.ErrNoRows
 	}
 
 	// 1. High-Performance Redis L1 Cache Lookup (O(1) memory read)
@@ -1600,7 +1941,12 @@ func (h *APIHandler) GetLatestTelemetry(w http.ResponseWriter, r *http.Request) 
 	// In-memory fallback
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if lt, ok := h.memLatest[id]; ok {
+	if err == nil && device != nil {
+		if lt, ok := h.memLatest[deviceKey(device.TenantID, device.DeviceID)]; ok {
+			writeJSON(w, http.StatusOK, lt)
+			return
+		}
+	} else if lt, ok := h.memLatest[deviceKey("", id)]; ok {
 		writeJSON(w, http.StatusOK, lt)
 		return
 	}
@@ -1766,10 +2112,15 @@ func (h *APIHandler) GetTelemetryHistory(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	device, err := h.resolveDevice(id)
-	if err == nil && caller.Role != "admin" && !h.userOwnsTenant(caller, device.TenantID) {
-		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to view telemetry for this device")
+	tenantHint := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	device, code, msg := h.resolveDeviceForCaller(caller, tenantHint, id)
+	if code == http.StatusForbidden {
+		writeError(w, code, msg)
 		return
+	}
+	var err error
+	if code != http.StatusOK {
+		err = sql.ErrNoRows
 	}
 
 	limitStr := r.URL.Query().Get("limit")
@@ -1790,8 +2141,7 @@ func (h *APIHandler) GetTelemetryHistory(w http.ResponseWriter, r *http.Request)
 	}
 
 	if h.isDBReady() {
-		device, err := h.resolveDevice(id)
-		if err == nil {
+		if err == nil && device != nil {
 			order := strings.ToUpper(r.URL.Query().Get("order"))
 			if order != "ASC" {
 				order = "DESC"
@@ -1935,7 +2285,13 @@ func (h *APIHandler) GetTelemetryHistory(w http.ResponseWriter, r *http.Request)
 	// In-memory fallback
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	records := h.memHistory[id]
+	targetTenant := "a0000000-0000-0000-0000-000000000001"
+	targetDeviceID := id
+	if err == nil && device != nil {
+		targetTenant = device.TenantID
+		targetDeviceID = device.DeviceID
+	}
+	records := h.memHistory[deviceKey(targetTenant, targetDeviceID)]
 	if records == nil {
 		records = make([]models.TelemetryRecord, 0)
 	}
@@ -1949,8 +2305,8 @@ func (h *APIHandler) GetTelemetryHistory(w http.ResponseWriter, r *http.Request)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"device_id":  id,
-		"tenant_id":  "a0000000-0000-0000-0000-000000000001",
+		"device_id":  targetDeviceID,
+		"tenant_id":  targetTenant,
 		"resolution": resolution,
 		"count":      len(records),
 		"history":    records,
@@ -1971,99 +2327,278 @@ func (h *APIHandler) RegenerateDeviceToken(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	dev, err := h.resolveDevice(id)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "Device not found")
-		return
-	}
-	if caller.Role != "admin" && !h.userOwnsTenant(caller, dev.TenantID) {
-		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to modify this device")
+	tenantHint := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	dev, code, msg := h.resolveDeviceForCaller(caller, tenantHint, id)
+	if code != http.StatusOK {
+		writeError(w, code, msg)
 		return
 	}
 
 	newToken := generateSecureToken(dev.DeviceID)
+	tokenHash := hashDeviceToken(newToken)
+	masked := maskDeviceToken(newToken)
 
 	h.mu.Lock()
-	if d, exists := h.memDevices[dev.DeviceID]; exists {
-		d.AuthToken = newToken
+	k := deviceKey(dev.TenantID, dev.DeviceID)
+	if d, exists := h.memDevices[k]; exists {
+		d.AuthToken = masked
+		d.AuthTokenHash = tokenHash
 		d.UpdatedAt = time.Now().UTC()
-		h.memDevices[dev.DeviceID] = d
+		h.memDevices[k] = d
+	} else {
+		devCopy := *dev
+		devCopy.AuthToken = masked
+		devCopy.AuthTokenHash = tokenHash
+		devCopy.UpdatedAt = time.Now().UTC()
+		h.memDevices[k] = devCopy
 	}
 	h.mu.Unlock()
 
 	if h.isDBReady() {
-		_, _ = h.DB.Exec("UPDATE devices SET auth_token = $1, updated_at = NOW() WHERE device_id = $2 OR id::text = $2", newToken, dev.DeviceID)
+		_, _ = h.DB.Exec("UPDATE devices SET auth_token = $1, auth_token_hash = $2, updated_at = NOW() WHERE tenant_id::text = $3 AND (device_id = $4 OR id::text = $4)", masked, tokenHash, dev.TenantID, dev.DeviceID)
 	}
+
+	h.syncDeviceMQTTCredentials(dev.TenantID, dev.DeviceID, newToken)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":     "success",
+		"tenant_id":  dev.TenantID,
 		"device_id":  dev.DeviceID,
 		"auth_token": newToken,
 		"message":    "Device security token regenerated successfully",
 	})
 }
 
+func (h *APIHandler) extractDeviceToken(r *http.Request) string {
+	if tok := strings.TrimSpace(r.Header.Get("X-Device-Token")); tok != "" {
+		return tok
+	}
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(authHeader, "Bearer ") {
+		tok := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+		// Ignore JWT tokens (which have 2 dots) when looking for device token
+		if tok != "" && strings.Count(tok, ".") != 2 {
+			return tok
+		}
+	}
+	if tok := strings.TrimSpace(r.URL.Query().Get("device_token")); tok != "" {
+		return tok
+	}
+	return ""
+}
+
+func (h *APIHandler) authenticateDeviceRequest(r *http.Request, tenantHint, deviceID string) (*models.Device, int, string) {
+	token := h.extractDeviceToken(r)
+	if token == "" {
+		return nil, http.StatusUnauthorized, "Unauthorized: device auth token required (X-Device-Token or Authorization: Bearer)"
+	}
+
+	tokenHash := hashDeviceToken(token)
+	tenantHint = strings.TrimSpace(tenantHint)
+
+	// 1. Fast-path lookup in warm in-memory device registry
+	var dev *models.Device
+	h.mu.RLock()
+	if tenantHint != "" {
+		if d, ok := h.memDevices[deviceKey(tenantHint, deviceID)]; ok && d.AuthTokenHash != "" {
+			dc := d
+			dev = &dc
+		}
+	}
+	if dev == nil {
+		for _, d := range h.memDevices {
+			if (d.DeviceID == deviceID || d.ID == deviceID) && (tenantHint == "" || d.TenantID == tenantHint) {
+				if d.AuthTokenHash != "" && hmac.Equal([]byte(d.AuthTokenHash), []byte(tokenHash)) {
+					dc := d
+					dev = &dc
+					break
+				}
+			}
+		}
+	}
+	h.mu.RUnlock()
+
+	// 2. Fallback to DB on cache miss (e.g. cold start after server reboot) and warm cache
+	if dev == nil && h.isDBReady() {
+		var row *sql.Row
+		if tenantHint != "" {
+			row = h.DB.QueryRow(`
+				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
+				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       metadata, created_at, updated_at
+				FROM devices
+				WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2)
+				LIMIT 1;
+			`, tenantHint, deviceID)
+		} else {
+			row = h.DB.QueryRow(`
+				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
+				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       metadata, created_at, updated_at
+				FROM devices
+				WHERE auth_token_hash = $1 AND (id::text = $2 OR device_id = $2)
+				LIMIT 1;
+			`, tokenHash, deviceID)
+		}
+
+		var d models.Device
+		var metadataBytes []byte
+		if err := row.Scan(
+			&d.ID, &d.TenantID, &d.ChannelID, &d.DeviceID, &d.Name, &d.DeviceType, &d.Status,
+			&d.AuthToken, &d.AuthTokenHash, &d.FirmwareVersion,
+			&metadataBytes, &d.CreatedAt, &d.UpdatedAt,
+		); err == nil {
+			d.Metadata = json.RawMessage(metadataBytes)
+			dev = &d
+			h.mu.Lock()
+			h.memDevices[deviceKey(d.TenantID, d.DeviceID)] = d
+			h.mu.Unlock()
+		}
+	}
+
+	if dev == nil {
+		return nil, http.StatusUnauthorized, "Unauthorized: device is not provisioned or auth token is invalid"
+	}
+
+	if tenantHint != "" && dev.TenantID != tenantHint {
+		return nil, http.StatusForbidden, "Forbidden: device does not belong to target workspace"
+	}
+
+	if dev.AuthTokenHash == "" || !hmac.Equal([]byte(dev.AuthTokenHash), []byte(tokenHash)) {
+		return nil, http.StatusUnauthorized, "Unauthorized: invalid device auth token"
+	}
+
+	return dev, http.StatusOK, ""
+}
+
+// ProcessTelemetryWithToken validates an optional (or required via REQUIRE_MQTT_DEVICE_TOKEN) device auth_token
+// before delegating to ProcessTelemetry.
+func (h *APIHandler) ProcessTelemetryWithToken(tenantID, channelID, deviceID, authToken string, telemetryTime time.Time, payloadData []byte) error {
+	if strings.EqualFold(os.Getenv("REQUIRE_MQTT_DEVICE_TOKEN"), "true") && strings.TrimSpace(authToken) == "" {
+		return fmt.Errorf("device auth_token is required for MQTT ingestion")
+	}
+
+	effectiveTenant := strings.TrimSpace(tenantID)
+	if effectiveTenant == "" {
+		effectiveTenant = "a0000000-0000-0000-0000-000000000001"
+	}
+
+	var preResolved *models.Device
+	if strings.TrimSpace(authToken) != "" {
+		dev, err := h.resolveDeviceForTenant(effectiveTenant, deviceID)
+		if err != nil {
+			return fmt.Errorf("device '%s' is not provisioned in tenant '%s'", deviceID, effectiveTenant)
+		}
+		if dev.AuthTokenHash == "" || !hmac.Equal([]byte(dev.AuthTokenHash), []byte(hashDeviceToken(authToken))) {
+			return fmt.Errorf("invalid device auth_token for device '%s'", deviceID)
+		}
+		preResolved = dev
+	}
+
+	return h.processTelemetryWithDevice(tenantID, channelID, deviceID, telemetryTime, payloadData, preResolved)
+}
+
 // ProcessTelemetry is the central thread-safe ingestion method used by both HTTP and MQTT subscribers.
-// It guarantees data is immediately visible in-memory and persisted to TimescaleDB if online.
+// It enforces device registration unless ALLOW_AUTO_PROVISION=true is explicitly enabled.
 func (h *APIHandler) ProcessTelemetry(tenantID, channelID, deviceID string, telemetryTime time.Time, payloadData []byte) error {
+	return h.processTelemetryWithDevice(tenantID, channelID, deviceID, telemetryTime, payloadData, nil)
+}
+
+func (h *APIHandler) processTelemetryWithDevice(tenantID, channelID, deviceID string, telemetryTime time.Time, payloadData []byte, preResolvedDev *models.Device) error {
 	if deviceID == "" {
 		return fmt.Errorf("device_id is required")
 	}
 
-	if tenantID == "" {
-		tenantID = "a0000000-0000-0000-0000-000000000001"
-	} else if !isValidUUID(tenantID) {
-		if h.isDBReady() {
-			var realID string
-			if err := h.DB.QueryRow("SELECT id::text FROM tenants WHERE slug = $1 LIMIT 1", tenantID).Scan(&realID); err == nil && realID != "" {
-				tenantID = realID
+	if preResolvedDev == nil {
+		if tenantID == "" {
+			tenantID = "a0000000-0000-0000-0000-000000000001"
+		} else if !isValidUUID(tenantID) {
+			if h.isDBReady() {
+				var realID string
+				if err := h.DB.QueryRow("SELECT id::text FROM tenants WHERE slug = $1 LIMIT 1", tenantID).Scan(&realID); err == nil && realID != "" {
+					tenantID = realID
+				} else {
+					return fmt.Errorf("unknown tenant '%s'", tenantID)
+				}
 			} else {
-				tenantID = "a0000000-0000-0000-0000-000000000001"
-			}
-		} else {
-			h.mu.RLock()
-			found := false
-			for tid, t := range h.memTenants {
-				if t.Slug == tenantID {
-					tenantID = tid
-					found = true
-					break
+				h.mu.RLock()
+				found := false
+				for tid, t := range h.memTenants {
+					if t.Slug == tenantID {
+						tenantID = tid
+						found = true
+						break
+					}
+				}
+				h.mu.RUnlock()
+				if !found {
+					return fmt.Errorf("unknown tenant '%s'", tenantID)
 				}
 			}
-			h.mu.RUnlock()
-			if !found {
-				tenantID = "a0000000-0000-0000-0000-000000000001"
-			}
 		}
+
+		if !h.tenantExists(tenantID) {
+			return fmt.Errorf("tenant '%s' does not exist", tenantID)
+		}
+	} else {
+		tenantID = preResolvedDev.TenantID
 	}
 
 	if telemetryTime.IsZero() {
 		telemetryTime = time.Now().UTC()
 	}
 
-	// 1. Thread-safe in-memory cache update
+	existingDevPtr := preResolvedDev
+	var resolveErr error
+	if existingDevPtr == nil {
+		// Ensure device is provisioned in this tenant (unless dev auto-provision is explicitly enabled)
+		existingDevPtr, resolveErr = h.resolveDeviceForTenant(tenantID, deviceID)
+		if resolveErr != nil && !h.isAutoProvisionEnabled() {
+			return fmt.Errorf("device '%s' is not provisioned in tenant '%s'", deviceID, tenantID)
+		}
+	}
+
+	// 1. Thread-safe in-memory cache update keyed by tenant+device
+	now := time.Now().UTC()
+	k := deviceKey(tenantID, deviceID)
+	shouldUpdateDeviceDB := false
 	h.mu.Lock()
-	existingDev, exists := h.memDevices[deviceID]
+	existingDev, exists := h.memDevices[k]
 	if !exists {
-		existingDev = models.Device{
-			ID:         deviceID,
-			TenantID:   tenantID,
-			ChannelID:  channelID,
-			DeviceID:   deviceID,
-			Name:            deviceID,
-			DeviceType:      "ESP32",
-			Status:          "online",
-			AuthToken:       generateSecureToken(deviceID),
-			FirmwareVersion: "v1.0.0",
-			Metadata:        json.RawMessage(`{}`),
-			CreatedAt:       time.Now().UTC(),
-			UpdatedAt:       time.Now().UTC(),
+		if resolveErr == nil && existingDevPtr != nil {
+			existingDev = *existingDevPtr
+			shouldUpdateDeviceDB = existingDev.Status != "online" || (channelID != "" && existingDev.ChannelID != channelID) || now.Sub(existingDev.UpdatedAt) >= 10*time.Second
+			existingDev.Status = "online"
+			if shouldUpdateDeviceDB {
+				existingDev.UpdatedAt = now
+			}
+			if channelID != "" {
+				existingDev.ChannelID = channelID
+			}
+		} else {
+			shouldUpdateDeviceDB = true
+			rawTok := generateSecureToken(deviceID)
+			existingDev = models.Device{
+				ID:              deviceID,
+				TenantID:        tenantID,
+				ChannelID:       channelID,
+				DeviceID:        deviceID,
+				Name:            deviceID,
+				DeviceType:      "ESP32",
+				Status:          "online",
+				AuthToken:       maskDeviceToken(rawTok),
+				AuthTokenHash:   hashDeviceToken(rawTok),
+				FirmwareVersion: "v1.0.0",
+				Metadata:        json.RawMessage(`{}`),
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			}
 		}
 	} else {
+		shouldUpdateDeviceDB = existingDev.Status != "online" || (channelID != "" && existingDev.ChannelID != channelID) || now.Sub(existingDev.UpdatedAt) >= 10*time.Second
 		existingDev.Status = "online"
-		existingDev.UpdatedAt = time.Now().UTC()
-		if existingDev.AuthToken == "" {
-			existingDev.AuthToken = generateSecureToken(deviceID)
+		if shouldUpdateDeviceDB {
+			existingDev.UpdatedAt = now
 		}
 		if existingDev.FirmwareVersion == "" {
 			existingDev.FirmwareVersion = "v1.0.0"
@@ -2072,72 +2607,76 @@ func (h *APIHandler) ProcessTelemetry(tenantID, channelID, deviceID string, tele
 			existingDev.ChannelID = channelID
 		}
 	}
-	h.memDevices[deviceID] = existingDev
+	h.memDevices[k] = existingDev
 
 	lt := models.LatestTelemetry{
 		TenantID:  tenantID,
 		DeviceID:  deviceID,
 		Time:      telemetryTime,
 		Payload:   json.RawMessage(payloadData),
-		UpdatedAt: time.Now().UTC(),
+		UpdatedAt: now,
 	}
-	h.memLatest[deviceID] = lt
-
-	// Asynchronously update Redis L1 Cache
-	if h.redisCache != nil {
-		if ltBytes, err := json.Marshal(lt); err == nil {
-			_ = h.redisCache.SetLatestTelemetry(tenantID, deviceID, ltBytes, 24*time.Hour)
-		}
-	}
+	h.memLatest[k] = lt
 
 	record := models.TelemetryRecord{
 		Time:      telemetryTime,
 		TenantID:  tenantID,
 		DeviceID:  deviceID,
 		Payload:   json.RawMessage(payloadData),
-		CreatedAt: time.Now().UTC(),
+		CreatedAt: now,
 	}
-	h.memHistory[deviceID] = append(h.memHistory[deviceID], record)
-	if len(h.memHistory[deviceID]) > 500 {
-		h.memHistory[deviceID] = h.memHistory[deviceID][len(h.memHistory[deviceID])-500:]
+	h.memHistory[k] = append(h.memHistory[k], record)
+	if len(h.memHistory[k]) > 500 {
+		h.memHistory[k] = h.memHistory[k][len(h.memHistory[k])-500:]
 	}
 	h.mu.Unlock()
+
+	// Update Redis L1 Cache outside the global mutex so concurrent writes do not serialize on network I/O
+	if h.redisCache != nil {
+		if ltBytes, err := json.Marshal(lt); err == nil {
+			_ = h.redisCache.SetLatestTelemetry(tenantID, deviceID, ltBytes, 24*time.Hour)
+		}
+	}
 
 	// Zero-latency real-time SSE broadcast
 	if h.sseBroker != nil {
 		h.sseBroker.BroadcastTenant(tenantID, "telemetry", lt)
 	}
 
-	// 2. Persist to TimescaleDB if connected
+	// 2. Persist to TimescaleDB if connected (never creates stub tenants!)
 	if h.isDBReady() {
-		_, _ = h.DB.Exec(`
-			INSERT INTO tenants (id, name, slug)
-			VALUES ($1, 'Workspace ' || SUBSTRING($1::text, 1, 8), 'workspace-' || SUBSTRING($1::text, 1, 8))
-			ON CONFLICT (id) DO NOTHING;
-		`, tenantID)
-
-		if channelID != "" {
-			regQuery := `
-				INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status)
-				VALUES ($1, $2, $3, $3, 'ESP32', 'online')
-				ON CONFLICT (tenant_id, device_id) DO UPDATE SET status = 'online', channel_id = EXCLUDED.channel_id, updated_at = NOW();
-			`
-			_, err := h.DB.Exec(regQuery, tenantID, channelID, deviceID)
-			if err != nil {
-				regFallback := `
-					INSERT INTO devices (tenant_id, device_id, name, device_type, status)
-					VALUES ($1, $2, $2, 'ESP32', 'online')
+		if resolveErr == nil {
+			if shouldUpdateDeviceDB {
+				if channelID != "" {
+					_, _ = h.DB.Exec(`UPDATE devices SET status = 'online', channel_id = $3, updated_at = NOW() WHERE tenant_id = $1 AND device_id = $2`, tenantID, deviceID, channelID)
+				} else {
+					_, _ = h.DB.Exec(`UPDATE devices SET status = 'online', updated_at = NOW() WHERE tenant_id = $1 AND device_id = $2`, tenantID, deviceID)
+				}
+			}
+		} else if h.isAutoProvisionEnabled() {
+			if channelID != "" {
+				regQuery := `
+					INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, auth_token_hash)
+					VALUES ($1, $2, $3, $3, 'ESP32', 'online', $4, $5)
+					ON CONFLICT (tenant_id, device_id) DO UPDATE SET status = 'online', channel_id = EXCLUDED.channel_id, updated_at = NOW();
+				`
+				_, err := h.DB.Exec(regQuery, tenantID, channelID, deviceID, existingDev.AuthToken, existingDev.AuthTokenHash)
+				if err != nil {
+					regFallback := `
+						INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash)
+						VALUES ($1, $2, $2, 'ESP32', 'online', $3, $4)
+						ON CONFLICT (tenant_id, device_id) DO UPDATE SET status = 'online', updated_at = NOW();
+					`
+					_, _ = h.DB.Exec(regFallback, tenantID, deviceID, existingDev.AuthToken, existingDev.AuthTokenHash)
+				}
+			} else {
+				regQuery := `
+					INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash)
+					VALUES ($1, $2, $2, 'ESP32', 'online', $3, $4)
 					ON CONFLICT (tenant_id, device_id) DO UPDATE SET status = 'online', updated_at = NOW();
 				`
-				_, _ = h.DB.Exec(regFallback, tenantID, deviceID)
+				_, _ = h.DB.Exec(regQuery, tenantID, deviceID, existingDev.AuthToken, existingDev.AuthTokenHash)
 			}
-		} else {
-			regQuery := `
-				INSERT INTO devices (tenant_id, device_id, name, device_type, status)
-				VALUES ($1, $2, $2, 'ESP32', 'online')
-				ON CONFLICT (tenant_id, device_id) DO UPDATE SET status = 'online', updated_at = NOW();
-			`
-			_, _ = h.DB.Exec(regQuery, tenantID, deviceID)
 		}
 
 		insertQuery := `
@@ -2176,12 +2715,20 @@ func (h *APIHandler) IngestDeviceTelemetry(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	tenantID := "a0000000-0000-0000-0000-000000000001"
-	if t, ok := rawObj["tenant_id"].(string); ok && t != "" {
-		tenantID = t
+	tenantHint := strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+	if tenantHint == "" {
+		if t, ok := rawObj["tenant_id"].(string); ok && t != "" {
+			tenantHint = strings.TrimSpace(t)
+		}
 	}
 
-	channelID := ""
+	dev, code, msg := h.authenticateDeviceRequest(r, tenantHint, id)
+	if code != http.StatusOK {
+		writeError(w, code, msg)
+		return
+	}
+
+	channelID := dev.ChannelID
 	if c, ok := rawObj["channel_id"].(string); ok && c != "" {
 		channelID = c
 	}
@@ -2200,15 +2747,16 @@ func (h *APIHandler) IngestDeviceTelemetry(w http.ResponseWriter, r *http.Reques
 		payloadData = bodyBytes
 	}
 
-	if err := h.ProcessTelemetry(tenantID, channelID, id, telemetryTime, payloadData); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if err := h.processTelemetryWithDevice(dev.TenantID, channelID, dev.DeviceID, telemetryTime, payloadData, dev); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	writeJSON(w, http.StatusCreated, map[string]interface{}{
 		"status":    "success",
 		"message":   "Telemetry ingested successfully",
-		"device_id": id,
+		"tenant_id": dev.TenantID,
+		"device_id": dev.DeviceID,
 		"time":      telemetryTime.Format(time.RFC3339Nano),
 	})
 }
@@ -2228,6 +2776,7 @@ func (h *APIHandler) IngestTelemetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = io.NopCloser(strings.NewReader(string(bodyBytes)))
 	r.SetPathValue("id", req.DeviceID)
 	h.IngestDeviceTelemetry(w, r)
 }
@@ -2245,34 +2794,38 @@ func (h *APIHandler) DeleteDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	businessDevID := id
-	dev, err := h.resolveDevice(id)
-	if err == nil && dev != nil {
-		businessDevID = dev.DeviceID
-		if caller.Role != "admin" && !h.userOwnsTenant(caller, dev.TenantID) {
-			writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to delete this device")
+	tenantHint := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	dev, code, msg := h.resolveDeviceForCaller(caller, tenantHint, id)
+	if code != http.StatusOK {
+		if code == http.StatusNotFound && caller.Role == "admin" {
+			// Admin cleanup fallback if device is absent
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"status":  "success",
+				"message": "Device and telemetry cleared successfully",
+			})
 			return
 		}
-	} else if caller.Role != "admin" {
-		writeError(w, http.StatusNotFound, "Device not found")
+		writeError(w, code, msg)
 		return
 	}
 
+	businessDevID := dev.DeviceID
+	k := deviceKey(dev.TenantID, businessDevID)
+
 	h.mu.Lock()
-	delete(h.memDevices, id)
-	delete(h.memDevices, businessDevID)
-	delete(h.memLatest, id)
-	delete(h.memLatest, businessDevID)
-	delete(h.memHistory, id)
-	delete(h.memHistory, businessDevID)
+	delete(h.memDevices, k)
+	delete(h.memLatest, k)
+	delete(h.memHistory, k)
 	h.mu.Unlock()
 
 	if h.isDBReady() {
-		_, _ = h.DB.Exec("DELETE FROM devices WHERE id::text = $1 OR device_id = $1 OR device_id = $2", id, businessDevID)
-		_, _ = h.DB.Exec("DELETE FROM latest_telemetry WHERE device_id = $1 OR device_id = $2", id, businessDevID)
-		_, _ = h.DB.Exec("DELETE FROM telemetry WHERE device_id = $1 OR device_id = $2", id, businessDevID)
-		_, _ = h.DB.Exec("DELETE FROM device_commands WHERE device_id = $1 OR device_id = $2", id, businessDevID)
+		_, _ = h.DB.Exec("DELETE FROM devices WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $3)", dev.TenantID, id, businessDevID)
+		_, _ = h.DB.Exec("DELETE FROM latest_telemetry WHERE tenant_id::text = $1 AND (device_id = $2 OR device_id = $3)", dev.TenantID, id, businessDevID)
+		_, _ = h.DB.Exec("DELETE FROM telemetry WHERE tenant_id::text = $1 AND (device_id = $2 OR device_id = $3)", dev.TenantID, id, businessDevID)
+		_, _ = h.DB.Exec("DELETE FROM device_commands WHERE tenant_id::text = $1 AND (device_id = $2 OR device_id = $3)", dev.TenantID, id, businessDevID)
 	}
+
+	h.revokeDeviceMQTTCredentials(dev.TenantID, businessDevID)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":  "success",
@@ -2527,8 +3080,8 @@ func (h *APIHandler) GetTelemetryStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, stats)
 }
 
-// ProcessCommandAck handles incoming MQTT command acknowledgment from hardware
-func (h *APIHandler) ProcessCommandAck(deviceID string, payloadData []byte) error {
+// ProcessCommandAckForTenant handles incoming MQTT command acknowledgments with explicit tenant scoping.
+func (h *APIHandler) ProcessCommandAckForTenant(tenantID, deviceID string, payloadData []byte) error {
 	var ack struct {
 		CommandID string `json:"command_id"`
 		DeviceID  string `json:"device_id"`
@@ -2543,7 +3096,7 @@ func (h *APIHandler) ProcessCommandAck(deviceID string, payloadData []byte) erro
 	}
 	now := time.Now().UTC()
 
-	var ackTenantID string
+	ackTenantID := strings.TrimSpace(tenantID)
 	h.mu.Lock()
 	if cmd, exists := h.memCommands[ack.CommandID]; exists {
 		cmd.Status = "ACKNOWLEDGED"
@@ -2553,7 +3106,9 @@ func (h *APIHandler) ProcessCommandAck(deviceID string, payloadData []byte) erro
 		cmd.Response = ack.Result
 		cmd.AckAt = &now
 		h.memCommands[ack.CommandID] = cmd
-		ackTenantID = cmd.TenantID
+		if ackTenantID == "" {
+			ackTenantID = cmd.TenantID
+		}
 	}
 	h.mu.Unlock()
 
@@ -2569,13 +3124,8 @@ func (h *APIHandler) ProcessCommandAck(deviceID string, payloadData []byte) erro
 	}
 
 	if ackTenantID == "" && ack.DeviceID != "" {
-		h.mu.RLock()
-		if dev, exists := h.memDevices[ack.DeviceID]; exists {
+		if dev, err := h.resolveDeviceForTenant("", ack.DeviceID); err == nil && dev != nil {
 			ackTenantID = dev.TenantID
-		}
-		h.mu.RUnlock()
-		if ackTenantID == "" && h.isDBReady() {
-			_ = h.DB.QueryRow("SELECT COALESCE(tenant_id::text, '') FROM devices WHERE device_id = $1 OR id::text = $1", ack.DeviceID).Scan(&ackTenantID)
 		}
 	}
 
@@ -2593,6 +3143,11 @@ func (h *APIHandler) ProcessCommandAck(deviceID string, payloadData []byte) erro
 	return nil
 }
 
+// ProcessCommandAck handles incoming MQTT command acknowledgment from hardware
+func (h *APIHandler) ProcessCommandAck(deviceID string, payloadData []byte) error {
+	return h.ProcessCommandAckForTenant("", deviceID, payloadData)
+}
+
 // AcknowledgeCommandHTTP handles POST /api/v1/devices/{id}/command_ack
 func (h *APIHandler) AcknowledgeCommandHTTP(w http.ResponseWriter, r *http.Request) {
 	deviceID := r.PathValue("id")
@@ -2607,7 +3162,14 @@ func (h *APIHandler) AcknowledgeCommandHTTP(w http.ResponseWriter, r *http.Reque
 	}
 	defer r.Body.Close()
 
-	if err := h.ProcessCommandAck(deviceID, bodyBytes); err != nil {
+	tenantHint := strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+	dev, code, msg := h.authenticateDeviceRequest(r, tenantHint, deviceID)
+	if code != http.StatusOK {
+		writeError(w, code, msg)
+		return
+	}
+
+	if err := h.ProcessCommandAckForTenant(dev.TenantID, dev.DeviceID, bodyBytes); err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("Failed processing acknowledgment: %v", err))
 		return
 	}
@@ -2631,26 +3193,42 @@ func (h *APIHandler) ProcessDeviceStatus(tenantID, deviceID, status string) erro
 	now := time.Now().UTC()
 
 	h.mu.Lock()
-	dev, exists := h.memDevices[deviceID]
-	if exists {
-		dev.Status = status
-		dev.UpdatedAt = now
-		h.memDevices[deviceID] = dev
-		if tenantID == "" {
-			tenantID = dev.TenantID
+	if tenantID != "" {
+		k := deviceKey(tenantID, deviceID)
+		if dev, exists := h.memDevices[k]; exists {
+			dev.Status = status
+			dev.UpdatedAt = now
+			h.memDevices[k] = dev
+		}
+	} else {
+		for k, dev := range h.memDevices {
+			if dev.DeviceID == deviceID || dev.ID == deviceID {
+				dev.Status = status
+				dev.UpdatedAt = now
+				h.memDevices[k] = dev
+				if tenantID == "" {
+					tenantID = dev.TenantID
+				}
+			}
 		}
 	}
 	h.mu.Unlock()
 
 	if h.isDBReady() {
-		if tenantID == "" {
+		if tenantID != "" {
+			_, _ = h.DB.Exec(`
+				UPDATE devices
+				SET status = $1, updated_at = $2
+				WHERE tenant_id::text = $3 AND (device_id = $4 OR id::text = $4);
+			`, status, now, tenantID, deviceID)
+		} else {
 			_ = h.DB.QueryRow("SELECT COALESCE(tenant_id::text, '') FROM devices WHERE device_id = $1 OR id::text = $1", deviceID).Scan(&tenantID)
+			_, _ = h.DB.Exec(`
+				UPDATE devices
+				SET status = $1, updated_at = $2
+				WHERE device_id = $3 OR id::text = $3;
+			`, status, now, deviceID)
 		}
-		_, _ = h.DB.Exec(`
-			UPDATE devices
-			SET status = $1, updated_at = $2
-			WHERE device_id = $3 OR id::text = $3;
-		`, status, now, deviceID)
 	}
 
 	if h.sseBroker != nil {
@@ -2669,43 +3247,47 @@ func (h *APIHandler) ProcessDeviceStatus(tenantID, deviceID, status string) erro
 func (h *APIHandler) CheckStaleDevices(timeout time.Duration) (int, error) {
 	now := time.Now().UTC()
 	cutoff := now.Add(-timeout)
-	staleDeviceIDs := make([]string, 0)
+	type staleTarget struct {
+		tenantID string
+		deviceID string
+	}
+	staleDevices := make([]staleTarget, 0)
 
 	if h.isDBReady() {
 		rows, err := h.DB.Query(`
-			SELECT device_id
+			SELECT tenant_id::text, device_id
 			FROM devices
 			WHERE status = 'online' AND updated_at < $1;
 		`, cutoff)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
-				var devID string
-				if err := rows.Scan(&devID); err == nil {
-					staleDeviceIDs = append(staleDeviceIDs, devID)
+				var tID, devID string
+				if err := rows.Scan(&tID, &devID); err == nil {
+					staleDevices = append(staleDevices, staleTarget{tenantID: tID, deviceID: devID})
 				}
 			}
 		}
 	} else {
 		h.mu.RLock()
-		for id, dev := range h.memDevices {
+		for _, dev := range h.memDevices {
 			if dev.Status == "online" && dev.UpdatedAt.Before(cutoff) {
-				staleDeviceIDs = append(staleDeviceIDs, id)
+				staleDevices = append(staleDevices, staleTarget{tenantID: dev.TenantID, deviceID: dev.DeviceID})
 			}
 		}
 		h.mu.RUnlock()
 	}
 
-	for _, devID := range staleDeviceIDs {
-		_ = h.ProcessDeviceStatus("", devID, "offline")
-		log.Printf("[HEARTBEAT] Device %s marked offline (no telemetry for >%v)", devID, timeout)
+	for _, target := range staleDevices {
+		_ = h.ProcessDeviceStatus(target.tenantID, target.deviceID, "offline")
+		log.Printf("[HEARTBEAT] Device %s (tenant %s) marked offline (no telemetry for >%v)", target.deviceID, target.tenantID, timeout)
 	}
 
-	return len(staleDeviceIDs), nil
+	return len(staleDevices), nil
 }
 
 // SendCommand handles POST /api/v1/devices/{id}/commands
-// Publishes downlink actuation commands to MQTT (devices/{id}/commands) and logs the command.
+// Publishes downlink actuation commands to MQTT and logs the command.
 func (h *APIHandler) SendCommand(w http.ResponseWriter, r *http.Request) {
 	caller := h.getCaller(r)
 	if caller == nil {
@@ -2719,13 +3301,10 @@ func (h *APIHandler) SendCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dev, err := h.resolveDevice(deviceID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "Device not found")
-		return
-	}
-	if caller.Role != "admin" && !h.userOwnsTenant(caller, dev.TenantID) {
-		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to control this device")
+	tenantHint := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	dev, code, msg := h.resolveDeviceForCaller(caller, tenantHint, deviceID)
+	if code != http.StatusOK {
+		writeError(w, code, msg)
 		return
 	}
 
@@ -2779,7 +3358,11 @@ func (h *APIHandler) SendCommand(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if h.mqttPub != nil {
-		if err := h.mqttPub.PublishCommand(dev.DeviceID, mqttPayload); err != nil {
+		if tenantPub, ok := h.mqttPub.(TenantMQTTPublisher); ok {
+			if err := tenantPub.PublishCommandForTenant(dev.TenantID, dev.DeviceID, mqttPayload); err != nil {
+				log.Printf("[MQTT] Notice: Command published locally (%v)", err)
+			}
+		} else if err := h.mqttPub.PublishCommand(dev.DeviceID, mqttPayload); err != nil {
 			log.Printf("[MQTT] Notice: Command published locally (%v)", err)
 		}
 	}
@@ -2793,9 +3376,21 @@ func (h *APIHandler) SendCommand(w http.ResponseWriter, r *http.Request) {
 
 // GetDeviceCommands handles GET /api/v1/devices/{id}/commands
 func (h *APIHandler) GetDeviceCommands(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
 	deviceID := r.PathValue("id")
 	if deviceID == "" {
 		writeError(w, http.StatusBadRequest, "Device ID is required in URL path")
+		return
+	}
+
+	tenantHint := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	dev, code, msg := h.resolveDeviceForCaller(caller, tenantHint, deviceID)
+	if code != http.StatusOK {
+		writeError(w, code, msg)
 		return
 	}
 
@@ -2803,10 +3398,10 @@ func (h *APIHandler) GetDeviceCommands(w http.ResponseWriter, r *http.Request) {
 		rows, err := h.DB.Query(`
 			SELECT id, device_id, COALESCE(tenant_id, ''), action, COALESCE(payload, '{}'::jsonb), status, COALESCE(response, ''), sent_at, ack_at
 			FROM device_commands
-			WHERE device_id = $1
+			WHERE device_id = $1 AND (tenant_id = $2 OR tenant_id IS NULL OR tenant_id = '')
 			ORDER BY sent_at DESC
 			LIMIT 50;
-		`, deviceID)
+		`, dev.DeviceID, dev.TenantID)
 		if err == nil {
 			defer rows.Close()
 			cmds := make([]models.DeviceCommand, 0)
@@ -2830,7 +3425,7 @@ func (h *APIHandler) GetDeviceCommands(w http.ResponseWriter, r *http.Request) {
 	defer h.mu.RUnlock()
 	cmds := make([]models.DeviceCommand, 0)
 	for _, c := range h.memCommands {
-		if c.DeviceID == deviceID {
+		if c.DeviceID == dev.DeviceID && (c.TenantID == "" || c.TenantID == dev.TenantID) {
 			cmds = append(cmds, c)
 		}
 	}
@@ -2844,6 +3439,444 @@ func (h *APIHandler) GetDeviceCommands(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"count":    len(cmds),
 		"commands": cmds,
+	})
+}
+
+// CreateProvisioningToken handles POST /api/v1/devices/provision-tokens
+// Generates a short-lived bootstrap claim token for zero-touch device onboarding.
+func (h *APIHandler) CreateProvisioningToken(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
+	var req struct {
+		TenantID   string `json:"tenant_id"`
+		ChannelID  string `json:"channel_id"`
+		DeviceType string `json:"device_type"`
+		NamePrefix string `json:"name_prefix"`
+		MaxUses    int    `json:"max_uses"`
+		TTLMinutes int    `json:"ttl_minutes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+
+	req.TenantID = strings.TrimSpace(req.TenantID)
+	if req.TenantID == "" {
+		req.TenantID = caller.TenantID
+	}
+	if req.TenantID == "" {
+		req.TenantID = "a0000000-0000-0000-0000-000000000001"
+	}
+
+	if caller.Role != "admin" && !h.userOwnsTenant(caller, req.TenantID) {
+		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to create provisioning tokens for this workspace")
+		return
+	}
+	if !h.tenantExists(req.TenantID) {
+		writeError(w, http.StatusNotFound, "Target workspace tenant does not exist")
+		return
+	}
+
+	if req.MaxUses <= 0 {
+		req.MaxUses = 1
+	} else if req.MaxUses > 1000 {
+		req.MaxUses = 1000
+	}
+
+	if req.TTLMinutes <= 0 {
+		req.TTLMinutes = 1440 // 24 hours default
+	} else if req.TTLMinutes > 43200 {
+		req.TTLMinutes = 43200 // 30 days max
+	}
+
+	if strings.TrimSpace(req.DeviceType) == "" {
+		req.DeviceType = "ESP32 + DHT22"
+	}
+	if strings.TrimSpace(req.NamePrefix) == "" {
+		req.NamePrefix = "ESP32 Sensor"
+	}
+
+	rawBytes := make([]byte, 12)
+	_, _ = rand.Read(rawBytes)
+	rawToken := "prov_" + hex.EncodeToString(rawBytes)
+	tokenHash := hashDeviceToken(rawToken)
+	tokenPrefix := rawToken[:13] + "••••"
+
+	idBytes := make([]byte, 6)
+	_, _ = rand.Read(idBytes)
+	now := time.Now().UTC()
+
+	pt := models.ProvisioningToken{
+		ID:          "pt-" + hex.EncodeToString(idBytes),
+		TokenHash:   tokenHash,
+		TokenPrefix: tokenPrefix,
+		TenantID:    req.TenantID,
+		ChannelID:   strings.TrimSpace(req.ChannelID),
+		DeviceType:  strings.TrimSpace(req.DeviceType),
+		NamePrefix:  strings.TrimSpace(req.NamePrefix),
+		MaxUses:     req.MaxUses,
+		UsesCount:   0,
+		ExpiresAt:   now.Add(time.Duration(req.TTLMinutes) * time.Minute),
+		CreatedBy:   caller.UserID,
+		CreatedAt:   now,
+	}
+
+	if h.isDBReady() {
+		var chArg interface{}
+		if pt.ChannelID != "" {
+			chArg = pt.ChannelID
+		}
+		_, err := h.DB.Exec(`
+			INSERT INTO provisioning_tokens (id, token_hash, token_prefix, tenant_id, channel_id, device_type, name_prefix, max_uses, uses_count, expires_at, created_by, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);
+		`, pt.ID, pt.TokenHash, pt.TokenPrefix, pt.TenantID, chArg, pt.DeviceType, pt.NamePrefix, pt.MaxUses, pt.UsesCount, pt.ExpiresAt, pt.CreatedBy, pt.CreatedAt)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed storing provisioning token: %v", err))
+			return
+		}
+	}
+
+	h.mu.Lock()
+	h.memProvTokens[pt.ID] = pt
+	h.mu.Unlock()
+
+	writeJSON(w, http.StatusCreated, map[string]interface{}{
+		"status":             "success",
+		"provisioning_token": rawToken,
+		"token":              pt,
+		"message":            "Provisioning claim token generated. Copy it now—it will not be shown again.",
+	})
+}
+
+// ListProvisioningTokens handles GET /api/v1/devices/provision-tokens
+func (h *APIHandler) ListProvisioningTokens(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
+	tenantID := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	var userTenantMap map[string]bool
+	if caller.Role != "admin" {
+		userTenantIDs := h.getUserTenantIDs(caller)
+		userTenantMap = make(map[string]bool)
+		for _, tid := range userTenantIDs {
+			userTenantMap[tid] = true
+		}
+		if tenantID != "" && !userTenantMap[tenantID] {
+			writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to view provisioning tokens for this workspace")
+			return
+		}
+	}
+
+	if h.isDBReady() {
+		var rows *sql.Rows
+		var err error
+		if caller.Role == "admin" || tenantID != "" {
+			rows, err = h.DB.Query(`
+				SELECT id, token_prefix, tenant_id, COALESCE(channel_id, ''), device_type, COALESCE(name_prefix, ''), max_uses, uses_count, expires_at, COALESCE(created_by, ''), created_at
+				FROM provisioning_tokens
+				WHERE ($1 = '' OR tenant_id::text = $1)
+				ORDER BY created_at DESC;
+			`, tenantID)
+		} else {
+			rows, err = h.DB.Query(`
+				SELECT id, token_prefix, tenant_id, COALESCE(channel_id, ''), device_type, COALESCE(name_prefix, ''), max_uses, uses_count, expires_at, COALESCE(created_by, ''), created_at
+				FROM provisioning_tokens
+				WHERE tenant_id IN (
+					SELECT id FROM tenants WHERE owner_id = $1 OR owner_id = $2 OR (owner_email != '' AND owner_email = $3)
+				)
+				ORDER BY created_at DESC;
+			`, caller.UserID, caller.Username, caller.Email)
+		}
+		if err == nil {
+			defer rows.Close()
+			list := make([]models.ProvisioningToken, 0)
+			for rows.Next() {
+				var pt models.ProvisioningToken
+				if err := rows.Scan(&pt.ID, &pt.TokenPrefix, &pt.TenantID, &pt.ChannelID, &pt.DeviceType, &pt.NamePrefix, &pt.MaxUses, &pt.UsesCount, &pt.ExpiresAt, &pt.CreatedBy, &pt.CreatedAt); err == nil {
+					list = append(list, pt)
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"count":  len(list),
+				"tokens": list,
+			})
+			return
+		}
+	}
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	list := make([]models.ProvisioningToken, 0)
+	for _, pt := range h.memProvTokens {
+		if caller.Role != "admin" && !userTenantMap[pt.TenantID] {
+			continue
+		}
+		if tenantID != "" && pt.TenantID != tenantID {
+			continue
+		}
+		list = append(list, pt)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].CreatedAt.After(list[j].CreatedAt)
+	})
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"count":  len(list),
+		"tokens": list,
+	})
+}
+
+// DeleteProvisioningToken handles DELETE /api/v1/devices/provision-tokens/{id}
+func (h *APIHandler) DeleteProvisioningToken(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "Provisioning token ID is required")
+		return
+	}
+
+	var ownerTenantID string
+	if h.isDBReady() {
+		_ = h.DB.QueryRow("SELECT tenant_id::text FROM provisioning_tokens WHERE id = $1", id).Scan(&ownerTenantID)
+	}
+	if ownerTenantID == "" {
+		h.mu.RLock()
+		if pt, ok := h.memProvTokens[id]; ok {
+			ownerTenantID = pt.TenantID
+		}
+		h.mu.RUnlock()
+	}
+
+	if ownerTenantID == "" {
+		writeError(w, http.StatusNotFound, "Provisioning token not found")
+		return
+	}
+	if caller.Role != "admin" && !h.userOwnsTenant(caller, ownerTenantID) {
+		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to revoke this token")
+		return
+	}
+
+	h.mu.Lock()
+	delete(h.memProvTokens, id)
+	h.mu.Unlock()
+
+	if h.isDBReady() {
+		_, _ = h.DB.Exec("DELETE FROM provisioning_tokens WHERE id = $1", id)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":  "success",
+		"message": "Provisioning token revoked successfully",
+	})
+}
+
+// ClaimDevice handles POST /api/v1/devices/claim
+// Exchanges a valid bootstrap claim token for permanent per-device credentials and topic config.
+func (h *APIHandler) ClaimDevice(w http.ResponseWriter, r *http.Request) {
+	if h.claimLimiter != nil && !h.claimLimiter.allow(getClientIP(r)) {
+		writeError(w, http.StatusTooManyRequests, "Too many device claim attempts. Please retry later.")
+		return
+	}
+
+	var req models.ClaimDeviceRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
+		return
+	}
+
+	claimToken := strings.TrimSpace(req.ClaimToken)
+	if claimToken == "" {
+		writeError(w, http.StatusBadRequest, "claim_token is required")
+		return
+	}
+
+	tokenHash := hashDeviceToken(claimToken)
+	now := time.Now().UTC()
+	var pt models.ProvisioningToken
+	claimed := false
+
+	if h.isDBReady() {
+		err := h.DB.QueryRow(`
+			UPDATE provisioning_tokens
+			SET uses_count = uses_count + 1
+			WHERE token_hash = $1 AND uses_count < max_uses AND expires_at > NOW()
+			RETURNING id, token_prefix, tenant_id, COALESCE(channel_id, ''), device_type, COALESCE(name_prefix, ''), max_uses, uses_count, expires_at, COALESCE(created_by, ''), created_at;
+		`, tokenHash).Scan(
+			&pt.ID, &pt.TokenPrefix, &pt.TenantID, &pt.ChannelID, &pt.DeviceType, &pt.NamePrefix,
+			&pt.MaxUses, &pt.UsesCount, &pt.ExpiresAt, &pt.CreatedBy, &pt.CreatedAt,
+		)
+		if err == nil {
+			claimed = true
+		}
+	}
+
+	if !claimed {
+		h.mu.Lock()
+		for id, memPT := range h.memProvTokens {
+			if hmac.Equal([]byte(memPT.TokenHash), []byte(tokenHash)) {
+				if memPT.ExpiresAt.Before(now) {
+					h.mu.Unlock()
+					writeError(w, http.StatusUnauthorized, "Provisioning claim token has expired")
+					return
+				}
+				if memPT.UsesCount >= memPT.MaxUses {
+					h.mu.Unlock()
+					writeError(w, http.StatusUnauthorized, "Provisioning claim token has reached its maximum uses")
+					return
+				}
+				memPT.UsesCount++
+				h.memProvTokens[id] = memPT
+				pt = memPT
+				claimed = true
+				break
+			}
+		}
+		h.mu.Unlock()
+	}
+
+	if !claimed {
+		writeError(w, http.StatusUnauthorized, "Invalid, expired, or exhausted provisioning claim token")
+		return
+	}
+
+	deviceID := sanitizeDeviceID(req.DeviceID)
+	if deviceID == "" && strings.TrimSpace(req.HardwareID) != "" {
+		hwClean := sanitizeDeviceID(strings.ReplaceAll(req.HardwareID, ":", ""))
+		if hwClean != "" {
+			deviceID = "esp32-" + hwClean
+		}
+	}
+	if deviceID == "" {
+		randSuffix := make([]byte, 4)
+		_, _ = rand.Read(randSuffix)
+		deviceID = "esp32-" + hex.EncodeToString(randSuffix)
+	}
+
+	// Prevent a different hardware unit from overwriting an already-claimed device_id in this workspace
+	if existingDev, err := h.resolveDeviceForTenant(pt.TenantID, deviceID); err == nil && existingDev != nil {
+		var metaMap map[string]interface{}
+		_ = json.Unmarshal(existingDev.Metadata, &metaMap)
+		existingHW, _ := metaMap["hardware_id"].(string)
+		incomingHW := strings.TrimSpace(req.HardwareID)
+		if existingDev.AuthTokenHash != "" && (existingHW == "" || incomingHW == "" || !strings.EqualFold(existingHW, incomingHW)) {
+			writeError(w, http.StatusConflict, "Conflict: device_id is already provisioned to a different hardware unit in this workspace")
+			return
+		}
+	}
+
+	deviceName := strings.TrimSpace(req.Name)
+	if deviceName == "" {
+		prefix := strings.TrimSpace(pt.NamePrefix)
+		if prefix == "" {
+			prefix = "ESP32 Sensor"
+		}
+		suffix := deviceID
+		if len(suffix) > 6 {
+			suffix = suffix[len(suffix)-6:]
+		}
+		deviceName = fmt.Sprintf("%s (%s)", prefix, suffix)
+	}
+
+	deviceType := strings.TrimSpace(req.DeviceType)
+	if deviceType == "" {
+		deviceType = pt.DeviceType
+	}
+	if deviceType == "" {
+		deviceType = "ESP32 + DHT22"
+	}
+
+	firmwareVer := strings.TrimSpace(req.FirmwareVersion)
+	if firmwareVer == "" {
+		firmwareVer = "v1.0.0"
+	}
+
+	rawTokenBytes := make([]byte, 16)
+	_, _ = rand.Read(rawTokenBytes)
+	rawDeviceToken := fmt.Sprintf("dev_tok_%x", rawTokenBytes)
+	deviceTokenHash := hashDeviceToken(rawDeviceToken)
+	maskedDeviceToken := maskDeviceToken(rawDeviceToken)
+
+	metaBytes, _ := json.Marshal(map[string]interface{}{
+		"hardware_id":       strings.TrimSpace(req.HardwareID),
+		"provisioned_via":   "claim_token",
+		"provisioning_id":   pt.ID,
+		"provisioned_at":    now.Format(time.RFC3339),
+	})
+
+	dev := models.Device{
+		ID:              deviceID,
+		TenantID:        pt.TenantID,
+		ChannelID:       pt.ChannelID,
+		DeviceID:        deviceID,
+		Name:            deviceName,
+		DeviceType:      deviceType,
+		Status:          "offline",
+		AuthToken:       maskedDeviceToken,
+		AuthTokenHash:   deviceTokenHash,
+		FirmwareVersion: firmwareVer,
+		Metadata:        metaBytes,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+
+	if h.isDBReady() {
+		var chArg interface{}
+		if dev.ChannelID != "" {
+			chArg = dev.ChannelID
+		}
+		_, err := h.DB.Exec(`
+			INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, auth_token_hash, firmware_version, metadata, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, 'offline', $6, $7, $8, $9, $10, $11)
+			ON CONFLICT (tenant_id, device_id) DO UPDATE SET
+				channel_id = COALESCE(EXCLUDED.channel_id, devices.channel_id),
+				name = EXCLUDED.name,
+				device_type = EXCLUDED.device_type,
+				auth_token = EXCLUDED.auth_token,
+				auth_token_hash = EXCLUDED.auth_token_hash,
+				firmware_version = EXCLUDED.firmware_version,
+				metadata = EXCLUDED.metadata,
+				updated_at = NOW();
+		`, dev.TenantID, chArg, dev.DeviceID, dev.Name, dev.DeviceType, maskedDeviceToken, deviceTokenHash, dev.FirmwareVersion, string(dev.Metadata), now, now)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed persisting claimed device: %v", err))
+			return
+		}
+	}
+
+	h.mu.Lock()
+	h.memDevices[deviceKey(dev.TenantID, dev.DeviceID)] = dev
+	h.mu.Unlock()
+
+	h.syncDeviceMQTTCredentials(dev.TenantID, dev.DeviceID, rawDeviceToken)
+
+	writeJSON(w, http.StatusCreated, map[string]interface{}{
+		"status":           "provisioned",
+		"tenant_id":        dev.TenantID,
+		"channel_id":       dev.ChannelID,
+		"device_id":        dev.DeviceID,
+		"name":             dev.Name,
+		"device_type":      dev.DeviceType,
+		"auth_token":       rawDeviceToken,
+		"firmware_version": dev.FirmwareVersion,
+		"mqtt": map[string]string{
+			"telemetry_topic": fmt.Sprintf("tenants/%s/devices/%s/telemetry", dev.TenantID, dev.DeviceID),
+			"command_topic":   fmt.Sprintf("tenants/%s/devices/%s/commands", dev.TenantID, dev.DeviceID),
+			"ack_topic":       fmt.Sprintf("tenants/%s/devices/%s/command_ack", dev.TenantID, dev.DeviceID),
+			"status_topic":    fmt.Sprintf("tenants/%s/devices/%s/status", dev.TenantID, dev.DeviceID),
+		},
+		"http_ingest_url": fmt.Sprintf("/api/v1/devices/%s/telemetry", dev.DeviceID),
 	})
 }
 
@@ -2897,28 +3930,47 @@ func (h *APIHandler) evaluateRules(tenantID, deviceID string, payloadData []byte
 		return
 	}
 
-	// 1. Fetch active rules
+	// 1. Fetch active rules (cached per tenant with 5s TTL when backed by Postgres)
 	var activeRules []models.Rule
 	if h.isDBReady() {
-		rows, err := h.DB.Query(`
-			SELECT id, tenant_id, name, COALESCE(description, ''), COALESCE(device_id, ''),
-			       field, operator, threshold, severity, enabled, created_at, updated_at
-			FROM rules
-			WHERE tenant_id = $1 AND enabled = TRUE
-		`, tenantID)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var r models.Rule
-				if err := rows.Scan(&r.ID, &r.TenantID, &r.Name, &r.Description, &r.DeviceID,
-					&r.Field, &r.Operator, &r.Threshold, &r.Severity, &r.Enabled, &r.CreatedAt, &r.UpdatedAt); err == nil {
-					activeRules = append(activeRules, r)
+		cacheHit := false
+		h.mu.RLock()
+		if entry, ok := h.memRuleCache[tenantID]; ok && time.Since(entry.fetchedAt) < 5*time.Second {
+			activeRules = entry.rules
+			cacheHit = true
+		}
+		h.mu.RUnlock()
+
+		if !cacheHit {
+			rows, err := h.DB.Query(`
+				SELECT id, tenant_id, name, COALESCE(description, ''), COALESCE(device_id, ''),
+				       field, operator, threshold, severity, enabled, created_at, updated_at
+				FROM rules
+				WHERE tenant_id = $1 AND enabled = TRUE
+			`, tenantID)
+			if err == nil {
+				dbRules := make([]models.Rule, 0)
+				for rows.Next() {
+					var r models.Rule
+					if err := rows.Scan(&r.ID, &r.TenantID, &r.Name, &r.Description, &r.DeviceID,
+						&r.Field, &r.Operator, &r.Threshold, &r.Severity, &r.Enabled, &r.CreatedAt, &r.UpdatedAt); err == nil {
+						dbRules = append(dbRules, r)
+					}
 				}
+				_ = rows.Close()
+				activeRules = dbRules
+				h.mu.Lock()
+				if h.memRuleCache == nil {
+					h.memRuleCache = make(map[string]cachedRulesEntry)
+				}
+				h.memRuleCache[tenantID] = cachedRulesEntry{
+					rules:     dbRules,
+					fetchedAt: time.Now(),
+				}
+				h.mu.Unlock()
 			}
 		}
-	}
-
-	if len(activeRules) == 0 {
+	} else {
 		h.mu.RLock()
 		for _, r := range h.memRules {
 			if r.Enabled && r.TenantID == tenantID {
@@ -3405,45 +4457,21 @@ func (h *APIHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var tenantsToDelete []string
+	var deletedUsername string
+
 	if existsInMem {
 		if userToDelete.Role == "admin" || userToDelete.Username == h.AdminUsername {
 			h.mu.Unlock()
 			writeError(w, http.StatusBadRequest, "Cannot delete administrator accounts")
 			return
 		}
+		deletedUsername = userToDelete.Username
 		delete(h.memUsers, userID)
 
-		// Delete all workspaces owned by this user
-		tenantsToDelete := make([]string, 0)
 		for tid, t := range h.memTenants {
-			if t.OwnerID == userID || t.OwnerID == userToDelete.Username {
+			if t.OwnerID == userID || t.OwnerID == deletedUsername {
 				tenantsToDelete = append(tenantsToDelete, tid)
-			}
-		}
-
-		for _, tid := range tenantsToDelete {
-			delete(h.memTenants, tid)
-			for devId, dev := range h.memDevices {
-				if dev.TenantID == tid {
-					delete(h.memDevices, devId)
-					delete(h.memLatest, devId)
-					delete(h.memHistory, devId)
-				}
-			}
-			for chanId, ch := range h.memChannels {
-				if ch.TenantID == tid {
-					delete(h.memChannels, chanId)
-				}
-			}
-			for rId, r := range h.memRules {
-				if r.TenantID == tid {
-					delete(h.memRules, rId)
-				}
-			}
-			for aId, a := range h.memAlarms {
-				if a.TenantID == tid {
-					delete(h.memAlarms, aId)
-				}
 			}
 		}
 	}
@@ -3457,14 +4485,38 @@ func (h *APIHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadRequest, "Cannot delete administrator accounts")
 				return
 			}
-			// Delete user's tenants (which cascades to channels, devices, telemetry, etc.)
-			_, _ = h.DB.Exec("DELETE FROM tenants WHERE owner_id = $1 OR owner_id = $2", userID, username)
-			// Delete user row
-			_, _ = h.DB.Exec("DELETE FROM users WHERE id = $1 OR username = $1", userID)
+			rows, qErr := h.DB.Query("SELECT id::text FROM tenants WHERE owner_id = $1 OR owner_id = $2", userID, username)
+			if qErr == nil {
+				for rows.Next() {
+					var tid string
+					if scanErr := rows.Scan(&tid); scanErr == nil && tid != "" {
+						tenantsToDelete = append(tenantsToDelete, tid)
+					}
+				}
+				_ = rows.Close()
+			}
 		} else if !existsInMem {
 			writeError(w, http.StatusNotFound, "User not found")
 			return
 		}
+	}
+
+	seenTenants := make(map[string]struct{}, len(tenantsToDelete))
+	for _, tid := range tenantsToDelete {
+		if _, seen := seenTenants[tid]; seen {
+			continue
+		}
+		seenTenants[tid] = struct{}{}
+		h.cleanupTenantResources(tid)
+	}
+
+	if h.isDBReady() {
+		if deletedUsername != "" {
+			_, _ = h.DB.Exec("DELETE FROM tenants WHERE owner_id = $1 OR owner_id = $2", userID, deletedUsername)
+		} else {
+			_, _ = h.DB.Exec("DELETE FROM tenants WHERE owner_id = $1", userID)
+		}
+		_, _ = h.DB.Exec("DELETE FROM users WHERE id = $1 OR username = $1", userID)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -3477,6 +4529,52 @@ func (h *APIHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 // ----------------------------------------------------------------------------
 // Rules Handlers (Guardrail Thresholds)
 // ----------------------------------------------------------------------------
+
+// authorizeTenantScopedResource checks authentication and verifies non-admin ownership of a rule or alarm.
+func (h *APIHandler) authorizeTenantScopedResource(caller *models.JWTClaims, resourceName string, tenantID string, found bool) (int, string) {
+	if caller == nil {
+		return http.StatusUnauthorized, fmt.Sprintf("Unauthorized: authentication required to modify %s", resourceName)
+	}
+	if !found {
+		return http.StatusNotFound, fmt.Sprintf("%s not found", resourceName)
+	}
+	if caller.Role != "admin" && !h.userOwnsTenant(caller, tenantID) {
+		return http.StatusForbidden, fmt.Sprintf("Forbidden: you do not have permission to modify this %s", resourceName)
+	}
+	return http.StatusOK, ""
+}
+
+func (h *APIHandler) findRuleTenantID(ruleID string) (string, bool) {
+	if h.isDBReady() {
+		var tenantID string
+		if err := h.DB.QueryRow("SELECT tenant_id::text FROM rules WHERE id = $1", ruleID).Scan(&tenantID); err == nil {
+			return tenantID, true
+		}
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if ru, ok := h.memRules[ruleID]; ok {
+		return ru.TenantID, true
+	}
+	return "", false
+}
+
+func (h *APIHandler) findAlarmTenantID(alarmID string) (string, bool) {
+	if h.isDBReady() {
+		var tenantID string
+		if err := h.DB.QueryRow("SELECT tenant_id::text FROM alarms WHERE id = $1", alarmID).Scan(&tenantID); err == nil {
+			return tenantID, true
+		}
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, al := range h.memAlarms {
+		if al.ID == alarmID {
+			return al.TenantID, true
+		}
+	}
+	return "", false
+}
 
 // GetRules handles GET /api/v1/rules
 func (h *APIHandler) GetRules(w http.ResponseWriter, r *http.Request) {
@@ -3493,9 +4591,14 @@ func (h *APIHandler) GetRules(w http.ResponseWriter, r *http.Request) {
 		}
 		if tenantID == "" {
 			userTenants := h.getUserTenantIDs(caller)
-			if len(userTenants) > 0 {
-				tenantID = userTenants[0]
+			if len(userTenants) == 0 {
+				writeJSON(w, http.StatusOK, map[string]interface{}{
+					"rules": []models.Rule{},
+					"count": 0,
+				})
+				return
 			}
+			tenantID = userTenants[0]
 		}
 	}
 	if tenantID == "" {
@@ -3532,7 +4635,7 @@ func (h *APIHandler) GetRules(w http.ResponseWriter, r *http.Request) {
 	defer h.mu.RUnlock()
 	rules := make([]models.Rule, 0)
 	for _, ru := range h.memRules {
-		if ru.TenantID == tenantID || tenantID == "" || ru.TenantID == "a0000000-0000-0000-0000-000000000001" {
+		if ru.TenantID == tenantID {
 			rules = append(rules, ru)
 		}
 	}
@@ -3544,22 +4647,41 @@ func (h *APIHandler) GetRules(w http.ResponseWriter, r *http.Request) {
 
 // CreateRule handles POST /api/v1/rules
 func (h *APIHandler) CreateRule(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required to create guardrail rules")
+		return
+	}
+
 	var ru models.Rule
 	if err := json.NewDecoder(r.Body).Decode(&ru); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 
-	if ru.Name == "" || ru.Field == "" || ru.Operator == "" {
+	if strings.TrimSpace(ru.Name) == "" || strings.TrimSpace(ru.Field) == "" || strings.TrimSpace(ru.Operator) == "" {
 		writeError(w, http.StatusBadRequest, "Missing required rule parameters: name, field, operator")
 		return
 	}
 
+	ru.TenantID = strings.TrimSpace(ru.TenantID)
+	if caller.Role != "admin" {
+		if ru.TenantID == "" {
+			userTenants := h.getUserTenantIDs(caller)
+			if len(userTenants) > 0 {
+				ru.TenantID = userTenants[0]
+			}
+		}
+		if ru.TenantID == "" || !h.userOwnsTenant(caller, ru.TenantID) {
+			writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to create rules in this workspace")
+			return
+		}
+	} else if ru.TenantID == "" {
+		ru.TenantID = "a0000000-0000-0000-0000-000000000001"
+	}
+
 	if ru.ID == "" {
 		ru.ID = fmt.Sprintf("rule-%s-%d", ru.Field, time.Now().UnixMilli())
-	}
-	if ru.TenantID == "" {
-		ru.TenantID = "a0000000-0000-0000-0000-000000000001"
 	}
 	if ru.Severity == "" {
 		ru.Severity = "CRITICAL"
@@ -3571,6 +4693,9 @@ func (h *APIHandler) CreateRule(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	h.memRules[ru.ID] = ru
+	if h.memRuleCache != nil {
+		delete(h.memRuleCache, ru.TenantID)
+	}
 	h.mu.Unlock()
 
 	if h.isDBReady() {
@@ -3599,14 +4724,24 @@ func (h *APIHandler) CreateRule(w http.ResponseWriter, r *http.Request) {
 
 // DeleteRule handles DELETE /api/v1/rules/{id}
 func (h *APIHandler) DeleteRule(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
 	id := r.PathValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "Rule ID is required")
 		return
 	}
 
+	ownerTenantID, found := h.findRuleTenantID(id)
+	if code, msg := h.authorizeTenantScopedResource(caller, "Rule", ownerTenantID, found); code != http.StatusOK {
+		writeError(w, code, msg)
+		return
+	}
+
 	h.mu.Lock()
 	delete(h.memRules, id)
+	if h.memRuleCache != nil {
+		delete(h.memRuleCache, ownerTenantID)
+	}
 	h.mu.Unlock()
 
 	if h.isDBReady() {
@@ -3642,9 +4777,14 @@ func (h *APIHandler) GetAlarms(w http.ResponseWriter, r *http.Request) {
 		}
 		if tenantID == "" {
 			userTenants := h.getUserTenantIDs(caller)
-			if len(userTenants) > 0 {
-				tenantID = userTenants[0]
+			if len(userTenants) == 0 {
+				writeJSON(w, http.StatusOK, map[string]interface{}{
+					"alarms": []models.Alarm{},
+					"count":  0,
+				})
+				return
 			}
+			tenantID = userTenants[0]
 		}
 	}
 
@@ -3687,7 +4827,7 @@ func (h *APIHandler) GetAlarms(w http.ResponseWriter, r *http.Request) {
 	defer h.mu.RUnlock()
 	alarms := make([]models.Alarm, 0)
 	for _, al := range h.memAlarms {
-		if (tenantID == "" || al.TenantID == tenantID || al.TenantID == "a0000000-0000-0000-0000-000000000001") &&
+		if al.TenantID == tenantID &&
 			(statusFilter == "" || al.Status == statusFilter) &&
 			(deviceID == "" || al.DeviceID == deviceID) {
 			alarms = append(alarms, al)
@@ -3701,9 +4841,16 @@ func (h *APIHandler) GetAlarms(w http.ResponseWriter, r *http.Request) {
 
 // AcknowledgeAlarm handles POST /api/v1/alarms/{id}/acknowledge
 func (h *APIHandler) AcknowledgeAlarm(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
 	id := r.PathValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "Alarm ID is required")
+		return
+	}
+
+	ownerTenantID, found := h.findAlarmTenantID(id)
+	if code, msg := h.authorizeTenantScopedResource(caller, "Alarm", ownerTenantID, found); code != http.StatusOK {
+		writeError(w, code, msg)
 		return
 	}
 
@@ -3730,9 +4877,16 @@ func (h *APIHandler) AcknowledgeAlarm(w http.ResponseWriter, r *http.Request) {
 
 // ResolveAlarm handles POST /api/v1/alarms/{id}/resolve
 func (h *APIHandler) ResolveAlarm(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
 	id := r.PathValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "Alarm ID is required")
+		return
+	}
+
+	ownerTenantID, found := h.findAlarmTenantID(id)
+	if code, msg := h.authorizeTenantScopedResource(caller, "Alarm", ownerTenantID, found); code != http.StatusOK {
+		writeError(w, code, msg)
 		return
 	}
 
@@ -3761,9 +4915,16 @@ func (h *APIHandler) ResolveAlarm(w http.ResponseWriter, r *http.Request) {
 
 // DeleteAlarm handles DELETE /api/v1/alarms/{id}
 func (h *APIHandler) DeleteAlarm(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
 	id := r.PathValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "Alarm ID is required")
+		return
+	}
+
+	ownerTenantID, found := h.findAlarmTenantID(id)
+	if code, msg := h.authorizeTenantScopedResource(caller, "Alarm", ownerTenantID, found); code != http.StatusOK {
+		writeError(w, code, msg)
 		return
 	}
 

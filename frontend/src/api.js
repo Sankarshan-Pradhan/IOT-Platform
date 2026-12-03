@@ -352,11 +352,15 @@ export async function triggerTelemetryPrune(maxRecords = 10000) {
   return await res.json();
 }
 
-export async function sendTelemetryHTTP(deviceId, payload) {
+export async function sendTelemetryHTTP(deviceId, payload, deviceToken = '') {
   try {
+    const headers = { 'Content-Type': 'application/json' };
+    if (deviceToken) {
+      headers['X-Device-Token'] = deviceToken;
+    }
     const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/telemetry`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -568,14 +572,55 @@ export async function testNotificationChannel(targetUrl, type = 'webhook') {
 // Device Provisioning & Over-the-Air (OTA) Updates
 // ----------------------------------------------------------------------------
 
-export async function regenerateDeviceToken(deviceId) {
-  const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/token`, {
+export async function regenerateDeviceToken(deviceId, tenantId = '') {
+  const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+  const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/token${query}`, {
     method: 'POST',
     headers: getAuthHeaders(),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.error || `Failed to rotate device token (HTTP ${res.status})`);
+  }
+  return await res.json();
+}
+
+export async function createProvisioningToken(tokenData) {
+  const res = await fetch(`${API_BASE_URL}/api/v1/devices/provision-tokens`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify(tokenData),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Failed creating provisioning token (HTTP ${res.status})`);
+  }
+  return await res.json();
+}
+
+export async function fetchProvisioningTokens(tenantId = '') {
+  try {
+    const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+    const res = await fetch(`${API_BASE_URL}/api/v1/devices/provision-tokens${query}`, {
+      headers: getAuthHeaders(),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    return data.tokens || [];
+  } catch (err) {
+    console.warn('[API] Could not fetch provisioning tokens:', err);
+    return [];
+  }
+}
+
+export async function deleteProvisioningToken(tokenId) {
+  const res = await fetch(`${API_BASE_URL}/api/v1/devices/provision-tokens/${encodeURIComponent(tokenId)}`, {
+    method: 'DELETE',
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Failed revoking provisioning token (HTTP ${res.status})`);
   }
   return await res.json();
 }

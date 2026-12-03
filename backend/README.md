@@ -4,7 +4,7 @@
 [![Database](https://img.shields.io/badge/TimescaleDB-PostgreSQL_16-FDB515?style=flat&logo=postgresql)](https://timescale.com)
 [![MQTT](https://img.shields.io/badge/Paho_MQTT-v1.4.3-660066?style=flat&logo=eclipsemosquitto)](https://github.com/eclipse/paho.mqtt.golang)
 
-The core application server for the IoT Platform, written in Go. It handles high-throughput MQTT telemetry ingestion from edge devices, auto-registration of microcontrollers, time-series storage in TimescaleDB, and serves low-latency REST APIs to the frontend dashboard.
+The core application server for the IoT Platform, written in Go. It enforces zero-touch provisioning & SHA-256 device authentication, syncs per-device Mosquitto Dynamic Security ACLs, ingests high-throughput telemetry into TimescaleDB + Redis L1 cache (`SetMaxOpenConns(20)` + warm device auth cache + 5s rule cache), and serves tenant-isolated REST & SSE APIs.
 
 ---
 
@@ -122,7 +122,7 @@ Returns the status of the backend service and database connectivity.
 ### 2. Authentication & User Registration
 
 #### `POST /api/v1/auth/register`
-Registers a new user account with personal details and bcrypt hashed password storage. Upon successful registration, the backend automatically generates an initial personal workspace (e.g. `"<Name>'s Workspace"`) and issues an immediate signed HS256 JWT session.
+Registers a new user account with personal details and bcrypt hashed password storage and issues an immediate signed HS256 JWT session. Upon first login, the user is guided through creating their isolated workspace via the onboarding setup screen (`TenantsView.jsx`).
 
 **Request Body:**
 ```json
@@ -875,16 +875,16 @@ go run firmware/tools/simulate_nodes.go -broker tcp://localhost:1883 -nodes 2
 
 ## 🧪 Unit Testing & CI Pipeline
 
-The backend includes 21 comprehensive Go unit test suites covering API handlers, in-memory CRUD operations, tenant cascading deletions, BOLA immunity (`TestMultiTenantSecurityAndBOLAIsolation`), SSE tenant isolation, and MQTT payload parsing.
+The backend includes **50 Go unit tests** (`go test -count=1 ./backend/...`) covering API handlers, provisioning claim tokens, hardware MAC binding, Mosquitto Dynamic Security payload sync, tenant/user cascading cleanup + credential revocation, BOLA isolation across devices/rules/alarms/FCM/SSE, production env validation, and MQTT topic parsing.
 
-Run all tests:
+Run all tests from repository root:
 ```bash
-go test -v ./...
+go test -v ./backend/...
 ```
 
 Run tests with race detection and fresh count:
 ```bash
-go test -count=1 -race ./...
+go test -count=1 -race ./backend/...
 ```
 
 Automated CI executes via **GitHub Actions** (`.github/workflows/ci.yml`) on every push and pull request, validating Go backend tests and frontend Vite builds.
@@ -895,15 +895,21 @@ Automated CI executes via **GitHub Actions** (`.github/workflows/ci.yml`) on eve
 
 | Variable | Default Value | Description |
 | :--- | :--- | :--- |
+| `APP_ENV` | `development` | Set to `production` to enforce non-default secrets and CORS restriction |
 | `PORT` | `8080` | Port for the HTTP REST server |
 | `DB_HOST` | `localhost` | PostgreSQL / TimescaleDB host |
 | `DB_PORT` | `5433` | PostgreSQL / TimescaleDB port |
 | `DB_USER` | `postgres` | Database username |
 | `DB_PASSWORD` | `postgres` | Database password |
 | `DB_NAME` | `iot_platform` | Database name |
-| `MQTT_BROKER` | `tcp://localhost:1883`| Mosquitto broker URI |
-| `ADMIN_API_KEY`| `iot_admin_secret_key_2026` | Secret key protecting DELETE and reset endpoints |
+| `MQTT_BROKER` | `tcp://localhost:1883` | Mosquitto broker URI |
+| `MQTT_USERNAME` | `iot_backend` | Mosquitto DynSec username for backend pub/sub |
+| `MQTT_PASSWORD` | `""` | Mosquitto DynSec password for backend |
+| `ALLOW_AUTO_PROVISION` | `false` | When `false`, unprovisioned devices are rejected on telemetry ingest |
+| `REQUIRE_MQTT_DEVICE_TOKEN` | `false` | Require embedded `auth_token` on MQTT payloads in addition to broker auth |
+| `ADMIN_API_KEY` | `iot_admin_secret_key_2026` | Secret key protecting admin/automation endpoints |
 | `JWT_SECRET` | `iot_platform_secret_jwt_key_2026_super_secure` | HMAC-SHA256 signing secret for session JWTs |
+| `CORS_ALLOWED_ORIGINS` | `*` | Allowed HTTP origins (comma-separated in production) |
 | `ADMIN_USERNAME` | `admin` | Default platform administrator username |
 | `ADMIN_PASSWORD` | `admin123` | Default platform administrator password |
 | `MAX_TELEMETRY_RECORDS` | `10000` | Maximum raw telemetry rows retained across the platform before FIFO pruning |

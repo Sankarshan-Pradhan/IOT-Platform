@@ -769,18 +769,60 @@ func (h *APIHandler) GetFCMConfig(w http.ResponseWriter, r *http.Request) {
 // GetFCMTokens handles GET /api/v1/notifications/fcm/tokens
 func (h *APIHandler) GetFCMTokens(w http.ResponseWriter, r *http.Request) {
 	caller := h.getCaller(r)
-	tenantID := r.URL.Query().Get("tenant_id")
-	if tenantID == "" && caller != nil && caller.TenantID != "" {
-		tenantID = caller.TenantID
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
+	tenantID := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	var userTenantMap map[string]bool
+	if caller.Role != "admin" {
+		userTenantIDs := h.getUserTenantIDs(caller)
+		userTenantMap = make(map[string]bool, len(userTenantIDs))
+		for _, tid := range userTenantIDs {
+			userTenantMap[tid] = true
+		}
+		if tenantID != "" {
+			if !userTenantMap[tenantID] {
+				writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to view FCM tokens for this workspace")
+				return
+			}
+		} else if len(userTenantIDs) == 0 {
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"count":  0,
+				"tokens": []FCMDeviceToken{},
+			})
+			return
+		}
 	}
 
 	if h.isDBReady() {
-		rows, err := h.DB.Query(`
-			SELECT id, user_id, COALESCE(tenant_id::text, ''), device_name, fcm_token, platform, enabled, created_at, last_used_at
-			FROM fcm_tokens
-			WHERE ($1 = '' OR tenant_id::text = $1 OR tenant_id IS NULL)
-			ORDER BY created_at DESC;
-		`, tenantID)
+		var rows *sql.Rows
+		var err error
+		if caller.Role == "admin" {
+			rows, err = h.DB.Query(`
+				SELECT id, user_id, COALESCE(tenant_id::text, ''), device_name, fcm_token, platform, enabled, created_at, last_used_at
+				FROM fcm_tokens
+				WHERE ($1 = '' OR tenant_id::text = $1)
+				ORDER BY created_at DESC;
+			`, tenantID)
+		} else if tenantID != "" {
+			rows, err = h.DB.Query(`
+				SELECT id, user_id, COALESCE(tenant_id::text, ''), device_name, fcm_token, platform, enabled, created_at, last_used_at
+				FROM fcm_tokens
+				WHERE tenant_id::text = $1
+				ORDER BY created_at DESC;
+			`, tenantID)
+		} else {
+			rows, err = h.DB.Query(`
+				SELECT id, user_id, COALESCE(tenant_id::text, ''), device_name, fcm_token, platform, enabled, created_at, last_used_at
+				FROM fcm_tokens
+				WHERE tenant_id IN (
+					SELECT id FROM tenants WHERE owner_id = $1 OR owner_id = $2 OR (owner_email != '' AND owner_email = $3)
+				)
+				ORDER BY created_at DESC;
+			`, caller.UserID, caller.Username, caller.Email)
+		}
 		if err == nil {
 			defer rows.Close()
 			list := make([]FCMDeviceToken, 0)
@@ -802,7 +844,10 @@ func (h *APIHandler) GetFCMTokens(w http.ResponseWriter, r *http.Request) {
 	defer h.mu.RUnlock()
 	list := make([]FCMDeviceToken, 0)
 	for _, tok := range h.memFCMTokens {
-		if tenantID == "" || tok.TenantID == tenantID || tok.TenantID == "" {
+		if caller.Role != "admin" && !userTenantMap[tok.TenantID] {
+			continue
+		}
+		if tenantID == "" || tok.TenantID == tenantID {
 			list = append(list, tok)
 		}
 	}
@@ -816,6 +861,11 @@ func (h *APIHandler) GetFCMTokens(w http.ResponseWriter, r *http.Request) {
 // RegisterFCMToken handles POST /api/v1/notifications/fcm/token
 func (h *APIHandler) RegisterFCMToken(w http.ResponseWriter, r *http.Request) {
 	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
 	var req struct {
 		TenantID   string `json:"tenant_id"`
 		DeviceName string `json:"device_name"`
@@ -840,17 +890,31 @@ func (h *APIHandler) RegisterFCMToken(w http.ResponseWriter, r *http.Request) {
 		req.Platform = "web"
 	}
 
-	userID := "anonymous-operator"
-	if caller != nil && caller.UserID != "" {
-		userID = caller.UserID
+	userID := caller.UserID
+	if userID == "" {
+		userID = "anonymous-operator"
 	}
 
-	tenantID := req.TenantID
-	if tenantID == "" && caller != nil && caller.TenantID != "" {
+	tenantID := strings.TrimSpace(req.TenantID)
+	if caller.Role != "admin" {
+		if tenantID == "" {
+			tenantID = caller.TenantID
+		}
+		if tenantID == "" || !h.userOwnsTenant(caller, tenantID) {
+			userTenants := h.getUserTenantIDs(caller)
+			if tenantID == "" && len(userTenants) > 0 {
+				tenantID = userTenants[0]
+			}
+		}
+		if tenantID == "" || !h.userOwnsTenant(caller, tenantID) {
+			writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to register FCM tokens for this workspace")
+			return
+		}
+	} else if tenantID == "" {
 		tenantID = caller.TenantID
-	}
-	if tenantID == "" {
-		tenantID = "a0000000-0000-0000-0000-000000000001"
+		if tenantID == "" {
+			tenantID = "a0000000-0000-0000-0000-000000000001"
+		}
 	}
 
 	b := make([]byte, 8)
@@ -900,9 +964,40 @@ func (h *APIHandler) RegisterFCMToken(w http.ResponseWriter, r *http.Request) {
 
 // DeleteFCMToken handles DELETE /api/v1/notifications/fcm/token/{id}
 func (h *APIHandler) DeleteFCMToken(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
 	id := r.PathValue("id")
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "Token ID is required")
+		return
+	}
+
+	var tokTenantID, tokUserID string
+	found := false
+	if h.isDBReady() {
+		if err := h.DB.QueryRow("SELECT COALESCE(tenant_id::text, ''), COALESCE(user_id, '') FROM fcm_tokens WHERE id = $1", id).Scan(&tokTenantID, &tokUserID); err == nil {
+			found = true
+		}
+	}
+	if !found {
+		h.mu.RLock()
+		if tok, ok := h.memFCMTokens[id]; ok {
+			tokTenantID = tok.TenantID
+			tokUserID = tok.UserID
+			found = true
+		}
+		h.mu.RUnlock()
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "FCM token not found")
+		return
+	}
+	if caller.Role != "admin" && tokUserID != caller.UserID && !h.userOwnsTenant(caller, tokTenantID) {
+		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to delete this FCM token")
 		return
 	}
 
@@ -922,6 +1017,12 @@ func (h *APIHandler) DeleteFCMToken(w http.ResponseWriter, r *http.Request) {
 
 // TestFCMPush handles POST /api/v1/notifications/fcm/test
 func (h *APIHandler) TestFCMPush(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
 	var req struct {
 		TenantID   string `json:"tenant_id"`
 		DeviceName string `json:"device_name"`
@@ -929,6 +1030,20 @@ func (h *APIHandler) TestFCMPush(w http.ResponseWriter, r *http.Request) {
 		Body       string `json:"body"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	tenantID := strings.TrimSpace(req.TenantID)
+	if caller.Role != "admin" {
+		if tenantID == "" {
+			userTenants := h.getUserTenantIDs(caller)
+			if len(userTenants) > 0 {
+				tenantID = userTenants[0]
+			}
+		}
+		if tenantID == "" || !h.userOwnsTenant(caller, tenantID) {
+			writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to dispatch test push alerts for this workspace")
+			return
+		}
+	}
 
 	if req.Title == "" {
 		req.Title = "🚨 [TEST ALERT] Machine Overheat Guardrail"
@@ -939,7 +1054,7 @@ func (h *APIHandler) TestFCMPush(w http.ResponseWriter, r *http.Request) {
 
 	testAlarm := models.Alarm{
 		ID:           "alarm-fcm-test-" + strconv.FormatInt(time.Now().Unix(), 10),
-		TenantID:     req.TenantID,
+		TenantID:     tenantID,
 		RuleName:     "High Temperature Guardrail Test",
 		DeviceID:     "esp32-dht22-node1",
 		Severity:     "CRITICAL",

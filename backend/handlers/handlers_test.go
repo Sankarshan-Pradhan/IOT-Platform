@@ -115,10 +115,36 @@ func TestGetAndCreateChannels(t *testing.T) {
 	}
 }
 
+func provisionTestDevice(t *testing.T, api *APIHandler, tenantID, deviceID string) string {
+	t.Helper()
+	if tenantID == "" {
+		tenantID = "a0000000-0000-0000-0000-000000000001"
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"device_id": deviceID,
+		"tenant_id": tenantID,
+		"name":      deviceID,
+	})
+	req := httptest.NewRequest("POST", "/api/v1/devices", bytes.NewBuffer(payload))
+	req.Header.Set("X-API-Key", api.AdminAPIKey)
+	rec := httptest.NewRecorder()
+	api.CreateDevice(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("failed provisioning test device %s: HTTP %d: %s", deviceID, rec.Code, rec.Body.String())
+	}
+	var dev map[string]interface{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &dev)
+	tok, _ := dev["auth_token"].(string)
+	if tok == "" {
+		t.Fatalf("expected auth_token when provisioning %s", deviceID)
+	}
+	return tok
+}
+
 func TestDeviceTelemetryLifecycle(t *testing.T) {
 	api := NewAPIHandler(nil, "test_secret_key")
 
-	// 1. Ingest telemetry for device 'esp32-test-node'
+	// 0. Unprovisioned / unauthenticated telemetry MUST be rejected with 401
 	telemetryData := map[string]interface{}{
 		"temperature_c": 24.8,
 		"humidity_pct":  56.2,
@@ -126,8 +152,20 @@ func TestDeviceTelemetryLifecycle(t *testing.T) {
 	}
 	body, _ := json.Marshal(telemetryData)
 
+	unauthIngest := httptest.NewRequest("POST", "/api/v1/devices/esp32-test-node/telemetry", bytes.NewBuffer(body))
+	unauthIngest.SetPathValue("id", "esp32-test-node")
+	unauthRec := httptest.NewRecorder()
+	api.IngestDeviceTelemetry(unauthRec, unauthIngest)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated telemetry, got %d", unauthRec.Code)
+	}
+
+	// 1. Provision device and ingest authenticated telemetry
+	devToken := provisionTestDevice(t, api, "", "esp32-test-node")
+
 	ingestReq := httptest.NewRequest("POST", "/api/v1/devices/esp32-test-node/telemetry", bytes.NewBuffer(body))
 	ingestReq.SetPathValue("id", "esp32-test-node")
+	ingestReq.Header.Set("X-Device-Token", devToken)
 	ingestRec := httptest.NewRecorder()
 
 	api.IngestDeviceTelemetry(ingestRec, ingestReq)
@@ -187,9 +225,11 @@ func TestAuthMiddleware(t *testing.T) {
 	apiKey := "secure_admin_key_123"
 	api := NewAPIHandler(nil, apiKey)
 
-	// Ingest a device to test deletion
+	// Provision and ingest a device to test deletion
+	devToken := provisionTestDevice(t, api, "", "esp32-auth-test")
 	ingestReq := httptest.NewRequest("POST", "/api/v1/devices/esp32-auth-test/telemetry", bytes.NewBuffer([]byte(`{"temp": 20}`)))
 	ingestReq.SetPathValue("id", "esp32-auth-test")
+	ingestReq.Header.Set("X-Device-Token", devToken)
 	api.IngestDeviceTelemetry(httptest.NewRecorder(), ingestReq)
 
 	protectedDelete := api.AuthMiddleware(api.DeleteDevice)
@@ -366,6 +406,10 @@ func TestGuardrailRuleEvaluation(t *testing.T) {
 	}
 
 	// 2. Normal temperature telemetry (25.0°C <= 35.0°C): No alarm should trigger
+	provisionTestDevice(t, api, "", "test-node-safe")
+	provisionTestDevice(t, api, "", "test-node-hot")
+	provisionTestDevice(t, api, "", "test-node-humid")
+
 	normalPayload := []byte(`{"temperature_c": 25.0, "humidity_pct": 50.0}`)
 	if err := api.ProcessTelemetry("a0000000-0000-0000-0000-000000000001", "", "test-node-safe", time.Now().UTC(), normalPayload); err != nil {
 		t.Fatalf("ProcessTelemetry failed: %v", err)
@@ -668,7 +712,8 @@ func TestDownlinkDeviceCommands(t *testing.T) {
 	pub := &mockPublisher{}
 	api.SetMQTTPublisher(pub)
 
-	// Ingest a device first
+	// Provision a device first
+	provisionTestDevice(t, api, "", "test-node-downlink")
 	_ = api.ProcessTelemetry("a0000000-0000-0000-0000-000000000001", "", "test-node-downlink", time.Now().UTC(), []byte(`{"temperature_c": 22.5}`))
 
 	// 1. Dispatch SendCommand (set_relay)
@@ -701,6 +746,7 @@ func TestDownlinkDeviceCommands(t *testing.T) {
 	// 2. Fetch commands for device
 	getReq := httptest.NewRequest("GET", "/api/v1/devices/test-node-downlink/commands", nil)
 	getReq.SetPathValue("id", "test-node-downlink")
+	getReq.Header.Set("X-API-Key", api.AdminAPIKey)
 	getRec := httptest.NewRecorder()
 	api.GetDeviceCommands(getRec, getReq)
 
@@ -718,6 +764,7 @@ func TestDownlinkDeviceCommands(t *testing.T) {
 	// 4. Verify command status is updated to ACKNOWLEDGED
 	getReq2 := httptest.NewRequest("GET", "/api/v1/devices/test-node-downlink/commands", nil)
 	getReq2.SetPathValue("id", "test-node-downlink")
+	getReq2.Header.Set("X-API-Key", api.AdminAPIKey)
 	getRec2 := httptest.NewRecorder()
 	api.GetDeviceCommands(getRec2, getReq2)
 
@@ -780,6 +827,7 @@ func TestNotificationChannels(t *testing.T) {
 func TestContinuousAggregatesAndDownsampling(t *testing.T) {
 	api := NewAPIHandler(nil, "test_secret_key")
 	devID := "node-rollup-test"
+	provisionTestDevice(t, api, "", devID)
 	baseTime := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
 
 	// Ingest 6 data points across 3 minutes
@@ -834,6 +882,7 @@ func TestContinuousAggregatesAndDownsampling(t *testing.T) {
 func TestTelemetryExport(t *testing.T) {
 	api := NewAPIHandler(nil, "test_secret_key")
 	devID := "node-export-test"
+	provisionTestDevice(t, api, "", devID)
 	now := time.Now().UTC()
 
 	_ = api.ProcessTelemetry("a0000000-0000-0000-0000-000000000001", "", devID, now, []byte(`{"temperature_c": 25.5, "humidity_pct": 55.0, "wifi_rssi": -65}`))
@@ -876,6 +925,7 @@ func TestDeviceProvisioningAndOTA(t *testing.T) {
 	pub := &mockPublisher{}
 	api.SetMQTTPublisher(pub)
 	devID := "node-ota-test"
+	provisionTestDevice(t, api, "", devID)
 	now := time.Now().UTC()
 
 	_ = api.ProcessTelemetry("a0000000-0000-0000-0000-000000000001", "", devID, now, []byte(`{"temperature_c": 21.0}`))
@@ -920,6 +970,8 @@ func TestTelemetryRetentionAndPruning(t *testing.T) {
 	api := NewAPIHandler(nil, "test_secret_key")
 	dev1 := "node-retention-01"
 	dev2 := "node-retention-02"
+	provisionTestDevice(t, api, "", dev1)
+	provisionTestDevice(t, api, "", dev2)
 
 	// 1. Configure Retention Policy with max 5 records
 	api.SetTelemetryRetention(5, 30)
@@ -1212,6 +1264,7 @@ func TestRedisCacheAndStats(t *testing.T) {
 	// Ingest telemetry record
 	devID := "node-redis-01"
 	tenantID := "a0000000-0000-0000-0000-000000000001"
+	provisionTestDevice(t, api, tenantID, devID)
 	payload := []byte(`{"temperature_c": 28.5, "humidity_pct": 55.0}`)
 	if err := api.ProcessTelemetry(tenantID, "", devID, time.Now().UTC(), payload); err != nil {
 		t.Fatalf("failed ingesting telemetry: %v", err)
@@ -1371,10 +1424,8 @@ func TestMultiTenantSecurityAndBOLAIsolation(t *testing.T) {
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
-	api.memDevices[devAlice.ID] = devAlice
-	api.memDevices[devAlice.DeviceID] = devAlice
-	api.memDevices[devBob.ID] = devBob
-	api.memDevices[devBob.DeviceID] = devBob
+	api.memDevices[deviceKey(devAlice.TenantID, devAlice.DeviceID)] = devAlice
+	api.memDevices[deviceKey(devBob.TenantID, devBob.DeviceID)] = devBob
 
 	// Generate JWTs
 	uAlice := models.User{ID: "usr-alice-001", Username: "alice", Role: "user"}
@@ -1495,5 +1546,653 @@ func TestMultiTenantSecurityAndBOLAIsolation(t *testing.T) {
 	broker.RemoveClient(aliceCh)
 	broker.RemoveClient(bobCh)
 }
+
+func TestProvisioningTokenAndDeviceClaimFlow(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+
+	// Setup User Alice & Tenant
+	tAlice := models.Tenant{
+		ID:      "11111111-1111-1111-1111-111111111111",
+		Name:    "Alice Lab",
+		Slug:    "alice-lab",
+		OwnerID: "usr-alice-claim",
+	}
+	api.memTenants[tAlice.ID] = tAlice
+	uAlice := models.User{ID: "usr-alice-claim", Username: "alice", Role: "user"}
+	aliceJWT, _, _ := api.GenerateJWT(uAlice, tAlice.ID, 2*time.Hour)
+
+	// 1. Alice generates a single-use claim token
+	ptReqBody, _ := json.Marshal(map[string]interface{}{
+		"tenant_id":   tAlice.ID,
+		"device_type": "ESP32 + DHT22",
+		"name_prefix": "Greenhouse Node",
+		"max_uses":    1,
+		"ttl_minutes": 60,
+	})
+	ptReq := httptest.NewRequest("POST", "/api/v1/devices/provision-tokens", bytes.NewBuffer(ptReqBody))
+	ptReq.Header.Set("Authorization", "Bearer "+aliceJWT)
+	ptRec := httptest.NewRecorder()
+	api.CreateProvisioningToken(ptRec, ptReq)
+	if ptRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for provisioning token, got %d: %s", ptRec.Code, ptRec.Body.String())
+	}
+
+	var ptRes map[string]interface{}
+	_ = json.Unmarshal(ptRec.Body.Bytes(), &ptRes)
+	rawClaimToken, _ := ptRes["provisioning_token"].(string)
+	if !strings.HasPrefix(rawClaimToken, "prov_") {
+		t.Fatalf("expected prov_ prefix on claim token, got %q", rawClaimToken)
+	}
+
+	// 2. ESP32 claims device using MAC address
+	claimBody, _ := json.Marshal(map[string]string{
+		"claim_token":      rawClaimToken,
+		"hardware_id":      "AA:BB:CC:DD:EE:FF",
+		"firmware_version": "v1.2.0",
+	})
+	claimReq := httptest.NewRequest("POST", "/api/v1/devices/claim", bytes.NewBuffer(claimBody))
+	claimRec := httptest.NewRecorder()
+	api.ClaimDevice(claimRec, claimReq)
+	if claimRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created on ClaimDevice, got %d: %s", claimRec.Code, claimRec.Body.String())
+	}
+
+	var claimRes map[string]interface{}
+	_ = json.Unmarshal(claimRec.Body.Bytes(), &claimRes)
+	claimedDevID, _ := claimRes["device_id"].(string)
+	claimedAuthToken, _ := claimRes["auth_token"].(string)
+	if claimedDevID != "esp32-aabbccddeeff" {
+		t.Fatalf("expected derived device_id 'esp32-aabbccddeeff', got %q", claimedDevID)
+	}
+	if !strings.HasPrefix(claimedAuthToken, "dev_tok_") {
+		t.Fatalf("expected dev_tok_ prefix on claimed auth_token, got %q", claimedAuthToken)
+	}
+
+	// 3. Reusing the single-use claim token MUST fail
+	claimReq2 := httptest.NewRequest("POST", "/api/v1/devices/claim", bytes.NewBuffer(claimBody))
+	claimRec2 := httptest.NewRecorder()
+	api.ClaimDevice(claimRec2, claimReq2)
+	if claimRec2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on reused single-use claim token, got %d", claimRec2.Code)
+	}
+
+	// 4. Claimed device can ingest telemetry using its issued auth_token
+	teleReq := httptest.NewRequest("POST", "/api/v1/devices/"+claimedDevID+"/telemetry", bytes.NewBuffer([]byte(`{"temperature_c": 23.1, "humidity_pct": 51.0}`)))
+	teleReq.SetPathValue("id", claimedDevID)
+	teleReq.Header.Set("X-Device-Token", claimedAuthToken)
+	teleRec := httptest.NewRecorder()
+	api.IngestDeviceTelemetry(teleRec, teleReq)
+	if teleRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created for claimed device telemetry, got %d: %s", teleRec.Code, teleRec.Body.String())
+	}
+
+	// 5. Wrong token MUST fail with 401
+	badTeleReq := httptest.NewRequest("POST", "/api/v1/devices/"+claimedDevID+"/telemetry", bytes.NewBuffer([]byte(`{"temperature_c": 99.9}`)))
+	badTeleReq.SetPathValue("id", claimedDevID)
+	badTeleReq.Header.Set("X-Device-Token", "dev_tok_wrong_secret")
+	badTeleRec := httptest.NewRecorder()
+	api.IngestDeviceTelemetry(badTeleRec, badTeleReq)
+	if badTeleRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong device token, got %d", badTeleRec.Code)
+	}
+}
+
+func TestCrossTenantSameDeviceIDIsolation(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+
+	tAlice := models.Tenant{ID: "22222222-2222-2222-2222-222222222222", Name: "Alice", Slug: "alice", OwnerID: "usr-a"}
+	tBob := models.Tenant{ID: "33333333-3333-3333-3333-333333333333", Name: "Bob", Slug: "bob", OwnerID: "usr-b"}
+	api.memTenants[tAlice.ID] = tAlice
+	api.memTenants[tBob.ID] = tBob
+
+	aliceJWT, _, _ := api.GenerateJWT(models.User{ID: "usr-a", Username: "a", Role: "user"}, tAlice.ID, time.Hour)
+	bobJWT, _, _ := api.GenerateJWT(models.User{ID: "usr-b", Username: "b", Role: "user"}, tBob.ID, time.Hour)
+
+	// Both Alice and Bob register a device with identical device_id "esp32-dht22-01"
+	tokAlice := provisionTestDevice(t, api, tAlice.ID, "esp32-dht22-01")
+	tokBob := provisionTestDevice(t, api, tBob.ID, "esp32-dht22-01")
+
+	// Each ingests different temperatures
+	reqA := httptest.NewRequest("POST", "/api/v1/devices/esp32-dht22-01/telemetry", bytes.NewBuffer([]byte(`{"temperature_c": 21.5}`)))
+	reqA.SetPathValue("id", "esp32-dht22-01")
+	reqA.Header.Set("X-Device-Token", tokAlice)
+	reqA.Header.Set("X-Tenant-ID", tAlice.ID)
+	recA := httptest.NewRecorder()
+	api.IngestDeviceTelemetry(recA, reqA)
+	if recA.Code != http.StatusCreated {
+		t.Fatalf("Alice ingest failed: %d %s", recA.Code, recA.Body.String())
+	}
+
+	reqB := httptest.NewRequest("POST", "/api/v1/devices/esp32-dht22-01/telemetry", bytes.NewBuffer([]byte(`{"temperature_c": 44.5}`)))
+	reqB.SetPathValue("id", "esp32-dht22-01")
+	reqB.Header.Set("X-Device-Token", tokBob)
+	reqB.Header.Set("X-Tenant-ID", tBob.ID)
+	recB := httptest.NewRecorder()
+	api.IngestDeviceTelemetry(recB, reqB)
+	if recB.Code != http.StatusCreated {
+		t.Fatalf("Bob ingest failed: %d %s", recB.Code, recB.Body.String())
+	}
+
+	// Alice reads her device's latest telemetry -> must see 21.5, not 44.5
+	getA := httptest.NewRequest("GET", "/api/v1/devices/esp32-dht22-01/telemetry/latest", nil)
+	getA.SetPathValue("id", "esp32-dht22-01")
+	getA.Header.Set("Authorization", "Bearer "+aliceJWT)
+	getARec := httptest.NewRecorder()
+	api.GetLatestTelemetry(getARec, getA)
+	if !strings.Contains(getARec.Body.String(), "21.5") || strings.Contains(getARec.Body.String(), "44.5") {
+		t.Fatalf("Cross-tenant telemetry collision! Alice got: %s", getARec.Body.String())
+	}
+
+	// Bob reads his device's latest telemetry -> must see 44.5, not 21.5
+	getB := httptest.NewRequest("GET", "/api/v1/devices/esp32-dht22-01/telemetry/latest", nil)
+	getB.SetPathValue("id", "esp32-dht22-01")
+	getB.Header.Set("Authorization", "Bearer "+bobJWT)
+	getBRec := httptest.NewRecorder()
+	api.GetLatestTelemetry(getBRec, getB)
+	if !strings.Contains(getBRec.Body.String(), "44.5") || strings.Contains(getBRec.Body.String(), "21.5") {
+		t.Fatalf("Cross-tenant telemetry collision! Bob got: %s", getBRec.Body.String())
+	}
+
+	// Bob cannot use Alice's token
+	spoofReq := httptest.NewRequest("POST", "/api/v1/devices/esp32-dht22-01/telemetry", bytes.NewBuffer([]byte(`{"temperature_c": 99.0}`)))
+	spoofReq.SetPathValue("id", "esp32-dht22-01")
+	spoofReq.Header.Set("X-Device-Token", tokAlice)
+	spoofReq.Header.Set("X-Tenant-ID", tBob.ID)
+	spoofRec := httptest.NewRecorder()
+	api.IngestDeviceTelemetry(spoofRec, spoofReq)
+	if spoofRec.Code != http.StatusUnauthorized && spoofRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 401/403 when using Alice token against Bob tenant, got %d", spoofRec.Code)
+	}
+}
+
+func TestGetDevicesMasksAuthToken(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+	rawTok := provisionTestDevice(t, api, "", "masked-tok-node")
+
+	req := httptest.NewRequest("GET", "/api/v1/devices", nil)
+	req.Header.Set("X-API-Key", api.AdminAPIKey)
+	rec := httptest.NewRecorder()
+	api.GetDevices(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, rawTok) {
+		t.Fatalf("GET /api/v1/devices leaked raw auth_token in response!")
+	}
+	if !strings.Contains(body, "••••") {
+		t.Fatalf("expected masked auth_token hint in GetDevices response, got %s", body)
+	}
+}
+
+type mockTenantMQTTProvisioner struct {
+	mockPublisher
+	lastSyncedTenant  string
+	lastSyncedDevice  string
+	lastSyncedToken   string
+	syncCount         int
+	lastRevokedTenant string
+	lastRevokedDevice string
+	revokeCount       int
+}
+
+func (m *mockTenantMQTTProvisioner) PublishCommandForTenant(tenantID, deviceID string, payload []byte) error {
+	m.lastTopic = fmt.Sprintf("tenants/%s/devices/%s/commands", tenantID, deviceID)
+	m.lastPayload = payload
+	return nil
+}
+
+func (m *mockTenantMQTTProvisioner) SyncDeviceCredentials(tenantID, deviceID, authToken string) error {
+	m.lastSyncedTenant = tenantID
+	m.lastSyncedDevice = deviceID
+	m.lastSyncedToken = authToken
+	m.syncCount++
+	return nil
+}
+
+func (m *mockTenantMQTTProvisioner) RevokeDeviceCredentials(tenantID, deviceID string) error {
+	m.lastRevokedTenant = tenantID
+	m.lastRevokedDevice = deviceID
+	m.revokeCount++
+	return nil
+}
+
+func TestMQTTDynamicSecuritySyncOnLifecycle(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+	prov := &mockTenantMQTTProvisioner{}
+	api.SetMQTTPublisher(prov)
+
+	tenantID := "a0000000-0000-0000-0000-000000000001"
+	devID := "esp32-dynsec-01"
+
+	// 1. Creating device syncs MQTT credentials & ACLs
+	rawTok := provisionTestDevice(t, api, tenantID, devID)
+	if prov.syncCount != 1 || prov.lastSyncedDevice != devID || prov.lastSyncedToken != rawTok {
+		t.Fatalf("expected SyncDeviceCredentials on CreateDevice, got count=%d dev=%q", prov.syncCount, prov.lastSyncedDevice)
+	}
+
+	// 2. Sending command publishes strictly to tenant-scoped topic
+	cmdReq := httptest.NewRequest("POST", "/api/v1/devices/"+devID+"/commands", bytes.NewBuffer([]byte(`{"action":"toggle_led","payload":{"state":true}}`)))
+	cmdReq.SetPathValue("id", devID)
+	cmdReq.Header.Set("X-API-Key", api.AdminAPIKey)
+	cmdRec := httptest.NewRecorder()
+	api.SendCommand(cmdRec, cmdReq)
+	if cmdRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d: %s", cmdRec.Code, cmdRec.Body.String())
+	}
+	expectedTopic := fmt.Sprintf("tenants/%s/devices/%s/commands", tenantID, devID)
+	if prov.lastTopic != expectedTopic {
+		t.Fatalf("expected command published to %q, got %q", expectedTopic, prov.lastTopic)
+	}
+
+	// 3. Rotating token re-syncs new MQTT password
+	rotReq := httptest.NewRequest("POST", "/api/v1/devices/"+devID+"/token", nil)
+	rotReq.SetPathValue("id", devID)
+	rotReq.Header.Set("X-API-Key", api.AdminAPIKey)
+	rotRec := httptest.NewRecorder()
+	api.RegenerateDeviceToken(rotRec, rotReq)
+	if rotRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on RegenerateDeviceToken, got %d", rotRec.Code)
+	}
+	var rotRes map[string]interface{}
+	_ = json.Unmarshal(rotRec.Body.Bytes(), &rotRes)
+	newTok, _ := rotRes["auth_token"].(string)
+	if prov.syncCount != 2 || prov.lastSyncedToken != newTok {
+		t.Fatalf("expected SyncDeviceCredentials on token rotation, got count=%d", prov.syncCount)
+	}
+
+	// 4. Deleting device revokes MQTT credentials & role
+	delReq := httptest.NewRequest("DELETE", "/api/v1/devices/"+devID, nil)
+	delReq.SetPathValue("id", devID)
+	delReq.Header.Set("X-API-Key", api.AdminAPIKey)
+	delRec := httptest.NewRecorder()
+	api.DeleteDevice(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on DeleteDevice, got %d", delRec.Code)
+	}
+	if prov.revokeCount != 1 || prov.lastRevokedTenant != tenantID || prov.lastRevokedDevice != devID {
+		t.Fatalf("expected RevokeDeviceCredentials on DeleteDevice, got count=%d dev=%q", prov.revokeCount, prov.lastRevokedDevice)
+	}
+}
+
+func TestProcessTelemetryWithTokenVerification(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+	tenantID := "a0000000-0000-0000-0000-000000000001"
+	devID := "esp32-mqtt-auth-01"
+	rawTok := provisionTestDevice(t, api, tenantID, devID)
+
+	// Valid token passes
+	if err := api.ProcessTelemetryWithToken(tenantID, "", devID, rawTok, time.Now().UTC(), []byte(`{"temperature_c":24.0}`)); err != nil {
+		t.Fatalf("expected valid auth_token to succeed, got: %v", err)
+	}
+
+	// Wrong token rejected
+	if err := api.ProcessTelemetryWithToken(tenantID, "", devID, "dev_tok_invalid", time.Now().UTC(), []byte(`{"temperature_c":24.0}`)); err == nil {
+		t.Fatalf("expected wrong auth_token to be rejected")
+	}
+
+	// Empty token rejected when REQUIRE_MQTT_DEVICE_TOKEN=true
+	t.Setenv("REQUIRE_MQTT_DEVICE_TOKEN", "true")
+	if err := api.ProcessTelemetryWithToken(tenantID, "", devID, "", time.Now().UTC(), []byte(`{"temperature_c":24.0}`)); err == nil {
+		t.Fatalf("expected empty auth_token to be rejected when REQUIRE_MQTT_DEVICE_TOKEN=true")
+	}
+}
+
+func TestGetFirmwareBinaryRequiresAuth(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+	devTok := provisionTestDevice(t, api, "", "ota-auth-node")
+
+	// 1. Unauthenticated download must be rejected with 401
+	req1 := httptest.NewRequest("GET", "/api/v1/ota/firmware/esp32_v1.bin", nil)
+	req1.SetPathValue("filename", "esp32_v1.bin")
+	rec1 := httptest.NewRecorder()
+	api.GetFirmwareBinary(rec1, req1)
+	if rec1.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized for unauthenticated firmware download, got %d", rec1.Code)
+	}
+
+	// 2. Invalid device token must be rejected with 401
+	req2 := httptest.NewRequest("GET", "/api/v1/ota/firmware/esp32_v1.bin?device_token=invalid_tok", nil)
+	req2.SetPathValue("filename", "esp32_v1.bin")
+	rec2 := httptest.NewRecorder()
+	api.GetFirmwareBinary(rec2, req2)
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized for invalid device token, got %d", rec2.Code)
+	}
+
+	// 3. Valid device token passes auth gate (404 because file doesn't exist on disk)
+	req3 := httptest.NewRequest("GET", "/api/v1/ota/firmware/missing_firmware.bin?device_token="+devTok, nil)
+	req3.SetPathValue("filename", "missing_firmware.bin")
+	rec3 := httptest.NewRecorder()
+	api.GetFirmwareBinary(rec3, req3)
+	if rec3.Code != http.StatusNotFound {
+		t.Fatalf("expected valid device token to pass auth gate and reach 404, got %d", rec3.Code)
+	}
+}
+
+func TestClaimDevicePreventsHardwareHijack(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+	tenantID := "a0000000-0000-0000-0000-000000000001"
+
+	// Create a batch claim token with 3 uses
+	ptBody, _ := json.Marshal(map[string]interface{}{
+		"tenant_id": tenantID,
+		"max_uses":  3,
+	})
+	ptReq := httptest.NewRequest("POST", "/api/v1/devices/provision-tokens", bytes.NewBuffer(ptBody))
+	ptReq.Header.Set("X-API-Key", api.AdminAPIKey)
+	ptRec := httptest.NewRecorder()
+	api.CreateProvisioningToken(ptRec, ptReq)
+	if ptRec.Code != http.StatusCreated {
+		t.Fatalf("failed creating batch claim token: %d", ptRec.Code)
+	}
+	var ptRes map[string]interface{}
+	_ = json.Unmarshal(ptRec.Body.Bytes(), &ptRes)
+	claimTok := ptRes["provisioning_token"].(string)
+
+	// Board A claims explicit device_id with hardware_id MAC-A
+	c1Body, _ := json.Marshal(map[string]string{
+		"claim_token": claimTok,
+		"device_id":   "shared-slot-01",
+		"hardware_id": "AA:BB:CC:00:00:01",
+	})
+	c1Req := httptest.NewRequest("POST", "/api/v1/devices/claim", bytes.NewBuffer(c1Body))
+	c1Rec := httptest.NewRecorder()
+	api.ClaimDevice(c1Rec, c1Req)
+	if c1Rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for Board A claim, got %d: %s", c1Rec.Code, c1Rec.Body.String())
+	}
+
+	// Board B attempts to hijack same device_id with different hardware_id MAC-B -> 409 Conflict
+	c2Body, _ := json.Marshal(map[string]string{
+		"claim_token": claimTok,
+		"device_id":   "shared-slot-01",
+		"hardware_id": "AA:BB:CC:00:00:02",
+	})
+	c2Req := httptest.NewRequest("POST", "/api/v1/devices/claim", bytes.NewBuffer(c2Body))
+	c2Rec := httptest.NewRecorder()
+	api.ClaimDevice(c2Rec, c2Req)
+	if c2Rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when different hardware tries to hijack device_id, got %d: %s", c2Rec.Code, c2Rec.Body.String())
+	}
+
+	// Board A re-claiming its own device_id with matching MAC-A succeeds
+	c3Req := httptest.NewRequest("POST", "/api/v1/devices/claim", bytes.NewBuffer(c1Body))
+	c3Rec := httptest.NewRecorder()
+	api.ClaimDevice(c3Rec, c3Req)
+	if c3Rec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 when same hardware re-claims its device_id, got %d: %s", c3Rec.Code, c3Rec.Body.String())
+	}
+}
+
+func registerTestOperatorJWT(t *testing.T, api *APIHandler, username string) (string, string) {
+	t.Helper()
+	regBody, _ := json.Marshal(models.RegisterRequest{
+		Name:     username + " Operator",
+		Mobile:   "+15550001111",
+		Email:    username + "@example.com",
+		Username: username,
+		Password: "password123",
+	})
+	req := httptest.NewRequest("POST", "/api/v1/auth/register", bytes.NewBuffer(regBody))
+	rec := httptest.NewRecorder()
+	api.Register(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("failed registering test user %s: HTTP %d: %s", username, rec.Code, rec.Body.String())
+	}
+	var res map[string]interface{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	tok, _ := res["token"].(string)
+
+	// Verify brand-new user with 0 workspaces gets 0 rules/alarms (does NOT leak default org)
+	zeroRulesReq := httptest.NewRequest("GET", "/api/v1/rules", nil)
+	zeroRulesReq.Header.Set("Authorization", "Bearer "+tok)
+	zeroRulesRec := httptest.NewRecorder()
+	api.GetRules(zeroRulesRec, zeroRulesReq)
+	var zeroRulesRes map[string]interface{}
+	_ = json.Unmarshal(zeroRulesRec.Body.Bytes(), &zeroRulesRes)
+	if zeroRulesRes["count"].(float64) != 0 {
+		t.Fatalf("expected 0-workspace user %s to see 0 rules, got %v", username, zeroRulesRes["count"])
+	}
+
+	// Create user's isolated workspace tenant
+	tBody, _ := json.Marshal(map[string]string{
+		"name": username + " Workspace",
+	})
+	tReq := httptest.NewRequest("POST", "/api/v1/tenants", bytes.NewBuffer(tBody))
+	tReq.Header.Set("Authorization", "Bearer "+tok)
+	tRec := httptest.NewRecorder()
+	api.CreateTenant(tRec, tReq)
+	if tRec.Code != http.StatusCreated {
+		t.Fatalf("failed creating tenant for %s: HTTP %d: %s", username, tRec.Code, tRec.Body.String())
+	}
+	var tRes map[string]interface{}
+	_ = json.Unmarshal(tRec.Body.Bytes(), &tRes)
+	tenantObj, _ := tRes["tenant"].(map[string]interface{})
+	tid, _ := tenantObj["id"].(string)
+	return tok, tid
+}
+
+func TestRulesAlarmsAndFCMTenantIsolation(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+
+	// Register Alice and Bob (each receives an isolated default workspace)
+	aliceTok, aliceTenant := registerTestOperatorJWT(t, api, "alice_sec")
+	bobTok, bobTenant := registerTestOperatorJWT(t, api, "bob_sec")
+
+	// 1. Unauthenticated access to Rules, Alarms, FCM endpoints MUST return 401
+	unauthRuleReq := httptest.NewRequest("POST", "/api/v1/rules", bytes.NewBufferString(`{"name":"X","field":"temperature_c","operator":">","threshold":10}`))
+	unauthRuleRec := httptest.NewRecorder()
+	api.CreateRule(unauthRuleRec, unauthRuleReq)
+	if unauthRuleRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated CreateRule, got %d", unauthRuleRec.Code)
+	}
+
+	unauthFCMReq := httptest.NewRequest("GET", "/api/v1/notifications/fcm/tokens", nil)
+	unauthFCMRec := httptest.NewRecorder()
+	api.GetFCMTokens(unauthFCMRec, unauthFCMReq)
+	if unauthFCMRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated GetFCMTokens, got %d", unauthFCMRec.Code)
+	}
+
+	// 2. Alice creates a rule and triggers an alarm in her workspace
+	ruleBody, _ := json.Marshal(map[string]interface{}{
+		"tenant_id": aliceTenant,
+		"name":      "Alice Thermal Rule",
+		"field":     "temperature_c",
+		"operator":  ">",
+		"threshold": 30.0,
+		"severity":  "CRITICAL",
+	})
+	crReq := httptest.NewRequest("POST", "/api/v1/rules", bytes.NewBuffer(ruleBody))
+	crReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	crRec := httptest.NewRecorder()
+	api.CreateRule(crRec, crReq)
+	if crRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 creating Alice rule, got %d: %s", crRec.Code, crRec.Body.String())
+	}
+	var crRes map[string]interface{}
+	_ = json.Unmarshal(crRec.Body.Bytes(), &crRes)
+	aliceRuleID := crRes["rule"].(map[string]interface{})["id"].(string)
+
+	// Provision device and trigger alarm in Alice's workspace
+	_ = provisionTestDevice(t, api, aliceTenant, "alice-node-1")
+	if err := api.ProcessTelemetry(aliceTenant, "", "alice-node-1", time.Now().UTC(), []byte(`{"temperature_c": 42.0}`)); err != nil {
+		t.Fatalf("ProcessTelemetry failed: %v", err)
+	}
+	alListReq := httptest.NewRequest("GET", "/api/v1/alarms?tenant_id="+aliceTenant, nil)
+	alListReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	alListRec := httptest.NewRecorder()
+	api.GetAlarms(alListRec, alListReq)
+	var alListRes map[string]interface{}
+	_ = json.Unmarshal(alListRec.Body.Bytes(), &alListRes)
+	alarms := alListRes["alarms"].([]interface{})
+	if len(alarms) == 0 {
+		t.Fatalf("expected Alice alarm to trigger")
+	}
+	aliceAlarmID := alarms[0].(map[string]interface{})["id"].(string)
+
+	// Bob MUST NOT see Alice's or default tenant's rules/alarms in his workspace
+	bobRulesReq := httptest.NewRequest("GET", "/api/v1/rules?tenant_id="+bobTenant, nil)
+	bobRulesReq.Header.Set("Authorization", "Bearer "+bobTok)
+	bobRulesRec := httptest.NewRecorder()
+	api.GetRules(bobRulesRec, bobRulesReq)
+	var bobRulesRes map[string]interface{}
+	_ = json.Unmarshal(bobRulesRec.Body.Bytes(), &bobRulesRes)
+	if bobRulesRes["count"].(float64) != 0 {
+		t.Fatalf("expected Bob to see 0 rules in his new workspace, got %v", bobRulesRes["count"])
+	}
+
+	// Bob MUST NOT be able to create a rule in Alice's tenant, delete Alice's rule, or ack/resolve/delete Alice's alarm
+	bobCrossRuleReq := httptest.NewRequest("POST", "/api/v1/rules", bytes.NewBuffer(ruleBody))
+	bobCrossRuleReq.Header.Set("Authorization", "Bearer "+bobTok)
+	bobCrossRuleRec := httptest.NewRecorder()
+	api.CreateRule(bobCrossRuleRec, bobCrossRuleReq)
+	if bobCrossRuleRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when Bob creates rule in Alice workspace, got %d", bobCrossRuleRec.Code)
+	}
+
+	delRuleReq := httptest.NewRequest("DELETE", "/api/v1/rules/"+aliceRuleID, nil)
+	delRuleReq.SetPathValue("id", aliceRuleID)
+	delRuleReq.Header.Set("Authorization", "Bearer "+bobTok)
+	delRuleRec := httptest.NewRecorder()
+	api.DeleteRule(delRuleRec, delRuleReq)
+	if delRuleRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when Bob deletes Alice rule, got %d", delRuleRec.Code)
+	}
+
+	for _, ep := range []struct {
+		method string
+		fn     func(http.ResponseWriter, *http.Request)
+	}{
+		{"POST", api.AcknowledgeAlarm},
+		{"POST", api.ResolveAlarm},
+		{"DELETE", api.DeleteAlarm},
+	} {
+		req := httptest.NewRequest(ep.method, "/api/v1/alarms/"+aliceAlarmID, nil)
+		req.SetPathValue("id", aliceAlarmID)
+		req.Header.Set("Authorization", "Bearer "+bobTok)
+		rec := httptest.NewRecorder()
+		ep.fn(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for cross-tenant alarm %s, got %d", ep.method, rec.Code)
+		}
+	}
+
+	// 3. FCM Isolation: Alice registers token, Bob cannot list/delete it or send test push to Alice's tenant
+	fcmBody, _ := json.Marshal(map[string]string{
+		"tenant_id":   aliceTenant,
+		"device_name": "Alice Phone",
+		"fcm_token":   "fcm_alice_secret_tok",
+		"platform":    "android",
+	})
+	fcmRegReq := httptest.NewRequest("POST", "/api/v1/notifications/fcm/token", bytes.NewBuffer(fcmBody))
+	fcmRegReq.Header.Set("Authorization", "Bearer "+aliceTok)
+	fcmRegRec := httptest.NewRecorder()
+	api.RegisterFCMToken(fcmRegRec, fcmRegReq)
+	if fcmRegRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 registering Alice FCM token, got %d", fcmRegRec.Code)
+	}
+	var fcmRegRes map[string]interface{}
+	_ = json.Unmarshal(fcmRegRec.Body.Bytes(), &fcmRegRes)
+	fcmID := fcmRegRes["token"].(map[string]interface{})["id"].(string)
+
+	bobDelFCMReq := httptest.NewRequest("DELETE", "/api/v1/notifications/fcm/token/"+fcmID, nil)
+	bobDelFCMReq.SetPathValue("id", fcmID)
+	bobDelFCMReq.Header.Set("Authorization", "Bearer "+bobTok)
+	bobDelFCMRec := httptest.NewRecorder()
+	api.DeleteFCMToken(bobDelFCMRec, bobDelFCMReq)
+	if bobDelFCMRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when Bob deletes Alice FCM token, got %d", bobDelFCMRec.Code)
+	}
+
+	bobPushReq := httptest.NewRequest("POST", "/api/v1/notifications/fcm/test", bytes.NewBufferString(fmt.Sprintf(`{"tenant_id":%q}`, aliceTenant)))
+	bobPushReq.Header.Set("Authorization", "Bearer "+bobTok)
+	bobPushRec := httptest.NewRecorder()
+	api.TestFCMPush(bobPushRec, bobPushReq)
+	if bobPushRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when Bob dispatches test FCM push to Alice tenant, got %d", bobPushRec.Code)
+	}
+}
+
+func TestDeleteTenantSlugCleanupAndChannelDeviceCountIsolation(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+	prov := &mockTenantMQTTProvisioner{}
+	api.SetMQTTPublisher(prov)
+
+	// 1. Create two tenants and register matching channel ID "chan-shared" in each
+	t1Body, _ := json.Marshal(map[string]string{"name": "Alpha Plant", "slug": "alpha-plant"})
+	t1Req := httptest.NewRequest("POST", "/api/v1/tenants", bytes.NewBuffer(t1Body))
+	t1Req.Header.Set("X-API-Key", api.AdminAPIKey)
+	t1Rec := httptest.NewRecorder()
+	api.CreateTenant(t1Rec, t1Req)
+	var t1Res map[string]interface{}
+	_ = json.Unmarshal(t1Rec.Body.Bytes(), &t1Res)
+	t1ID := t1Res["tenant"].(map[string]interface{})["id"].(string)
+
+	t2Body, _ := json.Marshal(map[string]string{"name": "Beta Plant", "slug": "beta-plant"})
+	t2Req := httptest.NewRequest("POST", "/api/v1/tenants", bytes.NewBuffer(t2Body))
+	t2Req.Header.Set("X-API-Key", api.AdminAPIKey)
+	t2Rec := httptest.NewRecorder()
+	api.CreateTenant(t2Rec, t2Req)
+	var t2Res map[string]interface{}
+	_ = json.Unmarshal(t2Rec.Body.Bytes(), &t2Res)
+	t2ID := t2Res["tenant"].(map[string]interface{})["id"].(string)
+
+	// Seed channels with same ID across distinct tenants in memChannels
+	api.mu.Lock()
+	api.memChannels["chan-shared-t1"] = models.Channel{ID: "chan-shared", TenantID: t1ID, Name: "Alpha Env"}
+	api.memChannels["chan-shared-t2"] = models.Channel{ID: "chan-shared", TenantID: t2ID, Name: "Beta Env"}
+	api.mu.Unlock()
+
+	// Provision 1 device assigned to chan-shared ONLY in t1ID
+	dBody, _ := json.Marshal(map[string]string{
+		"device_id":  "alpha-sensor-01",
+		"tenant_id":  t1ID,
+		"channel_id": "chan-shared",
+	})
+	dReq := httptest.NewRequest("POST", "/api/v1/devices", bytes.NewBuffer(dBody))
+	dReq.Header.Set("X-API-Key", api.AdminAPIKey)
+	dRec := httptest.NewRecorder()
+	api.CreateDevice(dRec, dReq)
+	if dRec.Code != http.StatusCreated {
+		t.Fatalf("failed creating device in t1: %d", dRec.Code)
+	}
+
+	// Verify GetChannels for t2ID reports 0 devices (not 1 from t1ID)
+	chReq := httptest.NewRequest("GET", "/api/v1/channels?tenant_id="+t2ID, nil)
+	chReq.Header.Set("X-API-Key", api.AdminAPIKey)
+	chRec := httptest.NewRecorder()
+	api.GetChannels(chRec, chReq)
+	var chRes map[string]interface{}
+	_ = json.Unmarshal(chRec.Body.Bytes(), &chRes)
+	chList := chRes["channels"].([]interface{})
+	if len(chList) != 1 || chList[0].(map[string]interface{})["devices_count"].(float64) != 0 {
+		t.Fatalf("expected t2 channel devices_count=0, got %v", chList)
+	}
+
+	// Delete t1 by SLUG ("alpha-plant") and verify device cleanup & MQTT credential revocation
+	delReq := httptest.NewRequest("DELETE", "/api/v1/tenants/alpha-plant", nil)
+	delReq.SetPathValue("id", "alpha-plant")
+	delReq.Header.Set("X-API-Key", api.AdminAPIKey)
+	delRec := httptest.NewRecorder()
+	api.DeleteTenant(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting tenant by slug, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+	if prov.revokeCount != 1 || prov.lastRevokedTenant != t1ID || prov.lastRevokedDevice != "alpha-sensor-01" {
+		t.Fatalf("expected MQTT credentials revoked on tenant deletion, got count=%d tenant=%q dev=%q", prov.revokeCount, prov.lastRevokedTenant, prov.lastRevokedDevice)
+	}
+
+	api.mu.RLock()
+	_, tenantStillExists := api.memTenants[t1ID]
+	_, deviceStillExists := api.memDevices[deviceKey(t1ID, "alpha-sensor-01")]
+	api.mu.RUnlock()
+	if tenantStillExists || deviceStillExists {
+		t.Fatalf("expected tenant and its devices removed from memory when deleted by slug")
+	}
+}
+
+
 
 

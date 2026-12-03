@@ -25,13 +25,14 @@ import {
   triggerDeviceOTA 
 } from '../api';
 
-export default function DeviceControlPanel({ deviceId, activeDeviceName, authToken }) {
+export default function DeviceControlPanel({ deviceId, tenantId, activeDeviceName, authToken, onTokenRotated }) {
   const [relayState, setRelayState] = useState(false);
   const [ledState, setLedState] = useState(false);
   const [samplingInterval, setSamplingInterval] = useState(5000);
   const [commands, setCommands] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isRebootModalOpen, setIsRebootModalOpen] = useState(false);
+  const [isFactoryResetModalOpen, setIsFactoryResetModalOpen] = useState(false);
   const [isOtaModalOpen, setIsOtaModalOpen] = useState(false);
   const [targetOtaVersion, setTargetOtaVersion] = useState('v1.1.0');
   const [tokenCopied, setTokenCopied] = useState(false);
@@ -39,10 +40,8 @@ export default function DeviceControlPanel({ deviceId, activeDeviceName, authTok
   const [currentToken, setCurrentToken] = useState(authToken || '');
 
   useEffect(() => {
-    if (authToken) {
-      setCurrentToken(authToken);
-    }
-  }, [authToken]);
+    setCurrentToken(authToken || '');
+  }, [authToken, deviceId]);
 
   // Load recent command history for this device
   const loadCommands = useCallback(async () => {
@@ -108,13 +107,27 @@ export default function DeviceControlPanel({ deviceId, activeDeviceName, authTok
     handleSendCommand('reboot', {});
   };
 
+  const handleTriggerFactoryReset = () => {
+    setIsFactoryResetModalOpen(false);
+    handleSendCommand('factory_reset', {});
+  };
+
+  const isTokenMasked = !currentToken || currentToken.includes('••••');
+
   const handleCopyToken = () => {
-    const tokenToCopy = currentToken || authToken || `tok_${deviceId}_${Math.random().toString(16).substring(2, 10)}`;
-    navigator.clipboard.writeText(tokenToCopy);
+    if (isTokenMasked) {
+      setStatusMessage({
+        type: 'error',
+        text: 'Full token is only displayed on creation or rotation. Click "Rotate" to issue a new copyable token.',
+      });
+      setTimeout(() => setStatusMessage(null), 4000);
+      return;
+    }
+    navigator.clipboard.writeText(currentToken);
     setTokenCopied(true);
     setStatusMessage({
       type: 'success',
-      text: `Auth token copied: ${tokenToCopy.substring(0, 16)}...`,
+      text: `Auth token copied: ${currentToken.substring(0, 16)}...`,
     });
     setTimeout(() => setTokenCopied(false), 2500);
     setTimeout(() => setStatusMessage(null), 3500);
@@ -123,12 +136,15 @@ export default function DeviceControlPanel({ deviceId, activeDeviceName, authTok
   const handleRotateToken = async () => {
     setIsLoading(true);
     try {
-      const res = await regenerateDeviceToken(deviceId);
+      const res = await regenerateDeviceToken(deviceId, tenantId || '');
       const newToken = res.auth_token;
       setCurrentToken(newToken);
+      if (onTokenRotated) {
+        onTokenRotated(deviceId, newToken);
+      }
       setStatusMessage({
         type: 'success',
-        text: `Security token rotated: ${newToken}`,
+        text: `Security token rotated & copied: ${newToken}`,
       });
       navigator.clipboard.writeText(newToken);
       setTokenCopied(true);
@@ -195,7 +211,9 @@ export default function DeviceControlPanel({ deviceId, activeDeviceName, authTok
             </h3>
             <p className="text-xs text-slate-500">
               Target: <strong className="font-semibold text-slate-800">{activeDeviceName || deviceId}</strong> &bull;{' '}
-              <span className="font-mono text-[11px] text-slate-400">devices/{deviceId}/commands</span>
+              <span className="font-mono text-[11px] text-slate-400">
+                {tenantId ? `tenants/${tenantId}/devices/${deviceId}/commands` : `devices/${deviceId}/commands`}
+              </span>
             </p>
           </div>
         </div>
@@ -327,16 +345,26 @@ export default function DeviceControlPanel({ deviceId, activeDeviceName, authTok
             </div>
           </div>
 
-          <div className="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between">
-            <span className="text-[11px] text-slate-500">Hardware Reset</span>
-            <button
-              onClick={() => setIsRebootModalOpen(true)}
-              disabled={isLoading}
-              className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition-colors inline-flex items-center gap-1 cursor-pointer"
-            >
-              <RotateCw className="w-3 h-3 text-rose-600" />
-              <span>Reboot</span>
-            </button>
+          <div className="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between gap-2">
+            <span className="text-[11px] text-slate-500">Device Reset</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                onClick={() => setIsFactoryResetModalOpen(true)}
+                disabled={isLoading}
+                className="px-2.5 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-bold transition-colors cursor-pointer"
+                title="Clear device NVS provisioning and reopen setup portal"
+              >
+                Factory Reset
+              </button>
+              <button
+                onClick={() => setIsRebootModalOpen(true)}
+                disabled={isLoading}
+                className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold transition-colors inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RotateCw className="w-3 h-3 text-rose-600" />
+                <span>Reboot</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -358,11 +386,15 @@ export default function DeviceControlPanel({ deviceId, activeDeviceName, authTok
             <div className="mt-2.5 flex items-center gap-1">
               <button
                 onClick={handleCopyToken}
-                className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold flex items-center gap-1 transition"
-                title="Copy Device Auth Token"
+                className={`px-2 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition ${
+                  isTokenMasked
+                    ? 'bg-slate-100 border-slate-200 text-slate-400 hover:bg-slate-200'
+                    : 'bg-white border-slate-200 hover:bg-slate-100 text-slate-700'
+                }`}
+                title={isTokenMasked ? 'Token is hashed at rest — click Rotate to generate a new copyable token' : 'Copy Device Auth Token'}
               >
                 {tokenCopied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3 text-slate-500" />}
-                <span>{tokenCopied ? 'Copied' : 'Copy Token'}</span>
+                <span>{tokenCopied ? 'Copied' : isTokenMasked ? 'Masked' : 'Copy Token'}</span>
               </button>
 
               <button
@@ -375,6 +407,11 @@ export default function DeviceControlPanel({ deviceId, activeDeviceName, authTok
                 <span>Rotate</span>
               </button>
             </div>
+            {currentToken && (
+              <p className="mt-1.5 text-[10px] font-mono text-slate-500 truncate" title={currentToken}>
+                {currentToken}
+              </p>
+            )}
           </div>
 
           <div className="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between">
@@ -400,7 +437,7 @@ export default function DeviceControlPanel({ deviceId, activeDeviceName, authTok
             Downlink Command Dispatch Log (Recent 10)
           </span>
           <span className="text-[10px] font-mono text-slate-400">
-            ACK topic: devices/{deviceId}/command_ack
+            ACK topic: {tenantId ? `tenants/${tenantId}/devices/${deviceId}/command_ack` : `devices/${deviceId}/command_ack`}
           </span>
         </div>
 
@@ -479,6 +516,35 @@ export default function DeviceControlPanel({ deviceId, activeDeviceName, authTok
                 className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm"
               >
                 Yes, Reboot Node
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Factory Reset Confirm Modal */}
+      {isFactoryResetModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-sm w-full p-5 space-y-4">
+            <div className="flex items-center gap-3 text-amber-600">
+              <AlertTriangle className="w-6 h-6" />
+              <h4 className="text-sm font-bold text-slate-900">Confirm NVS Factory Reset</h4>
+            </div>
+            <p className="text-xs text-slate-600">
+              This will wipe Wi-Fi and provisioning credentials from NVS flash on <strong className="font-bold text-slate-900">{deviceId}</strong> and reboot it into its <code className="font-mono">IoT-Setup-XXXX</code> captive portal.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                onClick={() => setIsFactoryResetModalOpen(false)}
+                className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleTriggerFactoryReset}
+                className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm"
+              >
+                Yes, Factory Reset
               </button>
             </div>
           </div>

@@ -1,2 +1,6 @@
 FROM eclipse-mosquitto:2
 COPY mosquitto.conf /mosquitto/config/mosquitto.conf
+COPY mosquitto-entrypoint.sh /mosquitto/config/mosquitto-entrypoint.sh
+RUN sed -i 's/\r$//' /mosquitto/config/mosquitto.conf /mosquitto/config/mosquitto-entrypoint.sh && \
+    chmod +x /mosquitto/config/mosquitto-entrypoint.sh
+CMD ["/mosquitto/config/mosquitto-entrypoint.sh"]

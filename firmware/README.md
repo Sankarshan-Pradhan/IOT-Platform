@@ -166,20 +166,21 @@ pio device monitor -b 115200
 
 ---
 
-## 🛠️ Option B: Flashing with Arduino IDE
+## 🛠️ Option B: Flashing with Arduino IDE (Zero-Touch Captive Portal Supported)
 
-1. Install ESP32 board support via **Boards Manager**.
-2. Install required libraries: `ArduinoJson`, `PubSubClient`, `DHT sensor library`.
-3. Open `firmware/arduino-ide/esp32_dht22/esp32_dht22.ino`.
-4. Select board **ESP32 Dev Module**, choose COM port, and upload.
+1. Install **esp32** by Espressif Systems via **Boards Manager**.
+2. Install required libraries via **Library Manager**: `DHT sensor library`, `Adafruit Unified Sensor`, `PubSubClient`, and `ArduinoJson` (v7+).
+3. Open `firmware/arduino-ide/esp32_dht22/esp32_dht22.ino` (includes `config.h`).
+4. Set `MQTT_BROKER` in `config.h` to your host LAN IP, or leave `WIFI_SSID` as `"YOUR_WIFI_SSID"` to configure everything wirelessly via the ESP32 WPA2 captive portal (`IoT-Setup-XXXX` -> `http://192.168.4.1`, default passphrase `iot-setup-2026`).
+5. Select board **ESP32 Dev Module**, choose COM port, and upload. Hold `BOOT` (GPIO 0) for 3s to factory-reset stored NVS credentials and reopen the setup portal.
 
 ---
 
 ## 💻 Offline Telemetry Simulator (No Hardware Required)
 
-You can simulate multiple nodes with upstream telemetry AND two-way downlink command execution:
+You can simulate provisioned nodes (or exchange a claim token from **Dashboard -> Add Device -> Claim Token**) with upstream telemetry AND two-way downlink command execution:
 ```bash
-go run firmware/tools/simulate_nodes.go -broker tcp://localhost:1883 -nodes 2
+go run firmware/tools/simulate_nodes.go -broker tcp://localhost:1883 -claim-token <prov_token>
 ```
 *The simulator listens for downlink commands (`set_relay`, `toggle_led`, `reboot`, `set_interval`, `ota_update`) and automatically publishes acknowledgments to `devices/<id>/command_ack`.*
 
@@ -189,10 +190,14 @@ go run firmware/tools/simulate_nodes.go -broker tcp://localhost:1883 -nodes 2
 
 | Definition | Default Example | Description |
 | :--- | :--- | :--- |
-| `WIFI_SSID` | `"Your_SSID"` | 2.4GHz WiFi network name |
-| `WIFI_PASSWORD` | `"Your_Password"` | WiFi password |
-| `MQTT_BROKER` | `"192.168.1.100"` | Local IP of your PC or server hosting Mosquitto |
+| `WIFI_SSID` | `"YOUR_WIFI_SSID"` | 2.4GHz WiFi network name (leave default to launch Captive Portal AP) |
+| `WIFI_PASSWORD` | `"YOUR_WIFI_PASSWORD"` | WiFi password |
+| `MQTT_BROKER` | `"192.168.1.100"` | Local IP of your PC or server hosting Mosquitto & Go Backend |
 | `MQTT_PORT` | `1883` | MQTT port |
+| `CLAIM_TOKEN` | `""` | Optional zero-touch claim token (`prov_...`) from Dashboard |
+| `DEVICE_AUTH_TOKEN` | `""` | Permanent per-device token (`dev_tok_...`, auto-saved in NVS) |
+| `SETUP_AP_PASSWORD` | `"iot-setup-2026"` | WPA2 passphrase (>= 8 chars) for `IoT-Setup-XXXX` setup AP |
+| `FACTORY_RESET_PIN` | `0` | Hold GPIO 0 (`BOOT`) for 3s to clear NVS and reopen setup portal |
 | `TENANT_ID` | `"a0000000-..."` | Target multi-tenant workspace UUID |
 | `DEVICE_ID` | `"esp32-dht22-01"` | Unique identifier for the edge board |
 | `DHT_PIN` | `4` | ESP32 GPIO for DHT22 DATA line |

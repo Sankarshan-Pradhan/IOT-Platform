@@ -2,6 +2,7 @@ package mqtt
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
@@ -238,5 +239,88 @@ func TestMQTTDeviceStatus_JSON(t *testing.T) {
 
 	if proc.lastStatus != "online" {
 		t.Errorf("expected status 'online', got '%s'", proc.lastStatus)
+	}
+}
+
+type mockAuthAckProcessor struct {
+	mockProcessor
+	lastAuthToken      string
+	lastAckTenantID    string
+	authTelemetryCalls int
+	tenantAckCalls     int
+}
+
+func (m *mockAuthAckProcessor) ProcessTelemetryWithToken(tenantID, channelID, deviceID, authToken string, telemetryTime time.Time, payloadData []byte) error {
+	m.lastAuthToken = authToken
+	m.authTelemetryCalls++
+	return m.ProcessTelemetry(tenantID, channelID, deviceID, telemetryTime, payloadData)
+}
+
+func (m *mockAuthAckProcessor) ProcessCommandAckForTenant(tenantID, deviceID string, payloadData []byte) error {
+	m.lastAckTenantID = tenantID
+	m.tenantAckCalls++
+	return m.ProcessCommandAck(deviceID, payloadData)
+}
+
+func TestBuildDynSecProvisionAndRevokePayloads(t *testing.T) {
+	provBytes, err := BuildDynSecProvisionPayload("t-111", "esp32-01", "dev_tok_secret123")
+	if err != nil {
+		t.Fatalf("BuildDynSecProvisionPayload failed: %v", err)
+	}
+	provStr := string(provBytes)
+	if !strings.Contains(provStr, `"username":"t-111:esp32-01"`) {
+		t.Errorf("expected tenant-scoped username in dynsec payload, got %s", provStr)
+	}
+	if !strings.Contains(provStr, `"topic":"tenants/t-111/devices/esp32-01/telemetry"`) {
+		t.Errorf("expected tenant-scoped telemetry ACL in dynsec payload, got %s", provStr)
+	}
+	if !strings.Contains(provStr, `"topic":"tenants/t-111/devices/esp32-01/commands"`) {
+		t.Errorf("expected tenant-scoped commands ACL in dynsec payload, got %s", provStr)
+	}
+	if !strings.Contains(provStr, `"command":"setClientPassword"`) {
+		t.Errorf("expected setClientPassword for idempotent rotation in dynsec payload, got %s", provStr)
+	}
+
+	revBytes, err := BuildDynSecRevokePayload("t-111", "esp32-01")
+	if err != nil {
+		t.Fatalf("BuildDynSecRevokePayload failed: %v", err)
+	}
+	revStr := string(revBytes)
+	if !strings.Contains(revStr, `"command":"deleteClient"`) || !strings.Contains(revStr, `"command":"deleteRole"`) {
+		t.Errorf("expected deleteClient and deleteRole in revoke payload, got %s", revStr)
+	}
+}
+
+func TestMQTTAuthenticatedIngestionAndTenantAck(t *testing.T) {
+	proc := &mockAuthAckProcessor{}
+	svc := &MQTTService{processor: proc}
+
+	// 1. Telemetry carrying auth_token should invoke ProcessTelemetryWithToken and strip token from stored payload
+	rawPayload := []byte(`{"auth_token":"dev_tok_abc","temperature_c":22.5,"humidity_pct":48.0}`)
+	svc.handleMessage(nil, &mockMQTTMessage{
+		topic:   "tenants/t-corp-01/devices/esp32-01/telemetry",
+		payload: rawPayload,
+	})
+
+	if proc.authTelemetryCalls != 1 {
+		t.Fatalf("expected 1 ProcessTelemetryWithToken call, got %d", proc.authTelemetryCalls)
+	}
+	if proc.lastAuthToken != "dev_tok_abc" {
+		t.Errorf("expected auth_token 'dev_tok_abc', got %q", proc.lastAuthToken)
+	}
+	if strings.Contains(string(proc.lastPayload), "dev_tok_abc") {
+		t.Errorf("expected auth_token to be stripped from stored sensor payload, got %s", string(proc.lastPayload))
+	}
+
+	// 2. Tenant-scoped command ACK should invoke ProcessCommandAckForTenant
+	svc.handleMessage(nil, &mockMQTTMessage{
+		topic:   "tenants/t-corp-01/devices/esp32-01/command_ack",
+		payload: []byte(`{"command_id":"cmd-1","status":"ACKNOWLEDGED"}`),
+	})
+	if proc.tenantAckCalls != 1 {
+		t.Fatalf("expected 1 ProcessCommandAckForTenant call, got %d", proc.tenantAckCalls)
+	}
+	if proc.lastAckTenantID != "t-corp-01" || proc.lastAckDeviceID != "esp32-01" {
+		t.Errorf("unexpected tenant/device on ACK: tenant=%q device=%q", proc.lastAckTenantID, proc.lastAckDeviceID)
 	}
 }
