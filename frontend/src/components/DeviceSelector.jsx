@@ -6,6 +6,8 @@ export default function DeviceSelector({
   channels = [],
   selectedDeviceId,
   onSelectDevice,
+  compareDeviceId = '',
+  onSelectCompareDevice = null,
   latestDataMap,
   viewMode,
   setViewMode,
@@ -74,27 +76,47 @@ export default function DeviceSelector({
 
         {/* View mode toggle (if 2+ devices) */}
         {devices.length > 1 && (
-          <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-0.5 text-xs">
-            <button
-              onClick={() => setViewMode('single')}
-              className={`px-3 py-1 rounded-md transition font-medium ${
-                viewMode === 'single'
-                  ? 'bg-white dark:bg-emerald-500 text-slate-900 dark:text-slate-950 font-bold shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              Single Focus
-            </button>
-            <button
-              onClick={() => setViewMode('compare')}
-              className={`px-3 py-1 rounded-md transition font-medium ${
-                viewMode === 'compare'
-                  ? 'bg-white dark:bg-emerald-500 text-slate-900 dark:text-slate-950 font-bold shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-              }`}
-            >
-              Compare Both
-            </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {viewMode === 'compare' && onSelectCompareDevice && (
+              <div className="flex items-center gap-1.5 text-xs">
+                <span className="text-[11px] font-semibold text-slate-500">Compare with:</span>
+                <select
+                  value={compareDeviceId}
+                  onChange={(e) => onSelectCompareDevice(e.target.value)}
+                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-mono text-slate-800 dark:text-slate-200"
+                >
+                  {devices
+                    .filter((d) => d.device_id !== selectedDeviceId)
+                    .map((d) => (
+                      <option key={d.device_id} value={d.device_id}>
+                        {d.name ? `${d.name} (${d.device_id})` : d.device_id}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            )}
+            <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-0.5 text-xs">
+              <button
+                onClick={() => setViewMode('single')}
+                className={`px-3 py-1 rounded-md transition font-medium ${
+                  viewMode === 'single'
+                    ? 'bg-white dark:bg-emerald-500 text-slate-900 dark:text-slate-950 font-bold shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                Single Focus
+              </button>
+              <button
+                onClick={() => setViewMode('compare')}
+                className={`px-3 py-1 rounded-md transition font-medium ${
+                  viewMode === 'compare'
+                    ? 'bg-white dark:bg-emerald-500 text-slate-900 dark:text-slate-950 font-bold shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                Compare Both
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -102,9 +124,9 @@ export default function DeviceSelector({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
         {devices.map((device) => {
           const isSelected = selectedDeviceId === device.device_id && viewMode === 'single';
-          const latest = latestDataMap[device.device_id];
-          const payload = latest?.payload || {};
           const isOnline = device.status === 'online';
+          const latest = isOnline ? latestDataMap[device.device_id] : null;
+          const payload = latest?.payload || {};
 
           return (
             <div
@@ -167,7 +189,7 @@ export default function DeviceSelector({
                         isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
                       }`}
                     />
-                    {device.status || 'online'}
+                    {device.status || 'offline'}
                   </span>
 
                   {!isAdmin && (
@@ -214,7 +236,7 @@ export default function DeviceSelector({
               {/* Footer info: RSSI & Last packet */}
               <div className="mt-3 flex items-center justify-between text-[11px] text-slate-400 dark:text-slate-500">
                 <div className="flex items-center gap-1">
-                  {payload.wifi_rssi ? (
+                  {isOnline && payload.wifi_rssi ? (
                     <>
                       <Wifi className="w-3 h-3 text-emerald-500" />
                       <span>{payload.wifi_rssi} dBm</span>
@@ -222,7 +244,7 @@ export default function DeviceSelector({
                   ) : (
                     <>
                       <WifiOff className="w-3 h-3 text-slate-400" />
-                      <span>Ready</span>
+                      <span>{isOnline ? 'Connected' : 'Offline'}</span>
                     </>
                   )}
                 </div>

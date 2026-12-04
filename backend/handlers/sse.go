@@ -67,7 +67,13 @@ func (b *SSEBroker) BroadcastTenant(tenantID, eventType string, data interface{}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	for ch, sub := range b.clients {
-		if tenantID == "" || sub.isAdmin || sub.tenantID == "" || sub.tenantID == tenantID {
+		allowed := false
+		if sub.tenantID != "" {
+			allowed = tenantID == "" || sub.tenantID == tenantID
+		} else {
+			allowed = tenantID == "" || sub.isAdmin
+		}
+		if allowed {
 			select {
 			case ch <- msg:
 			default:

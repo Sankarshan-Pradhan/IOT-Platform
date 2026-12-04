@@ -1,7 +1,6 @@
 # 📡 Edge Device Firmware (ESP32 + DHT22)
 
 [![PlatformIO](https://img.shields.io/badge/PlatformIO-Compatible-orange?style=flat&logo=platformio)](https://platformio.org)
-[![Arduino IDE](https://img.shields.io/badge/Arduino_IDE-Compatible-00979D?style=flat&logo=arduino)](https://arduino.cc)
 [![ESP32](https://img.shields.io/badge/Microcontroller-ESP32_WROOM_32-E7352C?style=flat&logo=espressif)](https://espressif.com)
 [![DHT22](https://img.shields.io/badge/Sensor-DHT22_%2F_AM2302-green?style=flat)](https://www.adafruit.com/product/385)
 
@@ -17,8 +16,7 @@ Production-ready firmware for the ESP32 microcontroller paired with the DHT22 (A
 - [Over-the-Air (OTA) Firmware Flashing](#-over-the-air-ota-firmware-flashing)
 - [Hardware Wiring & Schematics](#-hardware-wiring--schematics)
 - [Directory Layout](#-directory-layout)
-- [Flashing with PlatformIO (Recommended)](#-option-a-flashing-with-platformio-recommended)
-- [Flashing with Arduino IDE](#-option-b-flashing-with-arduino-ide)
+- [Flashing with PlatformIO (Recommended)](#-flashing-with-platformio-recommended)
 - [Offline Telemetry Simulator (No Hardware Required)](#-offline-telemetry-simulator-no-hardware-required)
 - [Configuration Reference (`config.h`)](#-configuration-reference-configh)
 
@@ -134,10 +132,6 @@ firmware/
 │   │   └── config.h.example  # Configuration template
 │   └── src/
 │       └── main.cpp          # Full non-blocking firmware implementation
-├── arduino-ide/              # Standalone Arduino IDE sketches
-│   └── esp32_dht22/
-│       ├── esp32_dht22.ino   # Arduino sketch (.ino)
-│       └── config.h          # Configuration header
 ├── tools/
 │   └── simulate_nodes.go     # Go-based MQTT multi-node simulator with downlink ACK
 └── README.md
@@ -145,7 +139,7 @@ firmware/
 
 ---
 
-## 🛠️ Option A: Flashing with PlatformIO (Recommended)
+## 🛠️ Flashing with PlatformIO (Recommended)
 
 ### 1. Configure Credentials
 Edit `firmware/esp32-dht22/include/config.h`:
@@ -163,16 +157,6 @@ cd firmware/esp32-dht22
 pio run --target upload
 pio device monitor -b 115200
 ```
-
----
-
-## 🛠️ Option B: Flashing with Arduino IDE (Zero-Touch Captive Portal Supported)
-
-1. Install **esp32** by Espressif Systems via **Boards Manager**.
-2. Install required libraries via **Library Manager**: `DHT sensor library`, `Adafruit Unified Sensor`, `PubSubClient`, and `ArduinoJson` (v7+).
-3. Open `firmware/arduino-ide/esp32_dht22/esp32_dht22.ino` (includes `config.h`).
-4. Set `MQTT_BROKER` in `config.h` to your host LAN IP, or leave `WIFI_SSID` as `"YOUR_WIFI_SSID"` to configure everything wirelessly via the ESP32 WPA2 captive portal (`IoT-Setup-XXXX` -> `http://192.168.4.1`, default passphrase `iot-setup-2026`).
-5. Select board **ESP32 Dev Module**, choose COM port, and upload. Hold `BOOT` (GPIO 0) for 3s to factory-reset stored NVS credentials and reopen the setup portal.
 
 ---
 

@@ -140,6 +140,18 @@ func (cs *CacheService) SetLatestTelemetry(tenantID, deviceID string, payload []
 	return nil
 }
 
+// DeleteLatestTelemetry removes a cached device telemetry snapshot from Redis and memory fallback
+func (cs *CacheService) DeleteLatestTelemetry(tenantID, deviceID string) {
+	key := telemetryKey(tenantID, deviceID)
+	cs.memCache.Delete(key)
+
+	if cs.IsConnected() && cs.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		defer cancel()
+		_ = cs.client.Del(ctx, key).Err()
+	}
+}
+
 // CheckRateLimit enforces distributed sliding-window or fixed-window rate limiting
 func (cs *CacheService) CheckRateLimit(key string, maxAttempts int, window time.Duration) (bool, int, error) {
 	rateKey := fmt.Sprintf("iot:ratelimit:%s", key)

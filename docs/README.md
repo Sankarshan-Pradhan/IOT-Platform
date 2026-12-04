@@ -52,7 +52,7 @@ Comprehensive architecture specifications, hardware wiring diagrams, database sc
    - MQTT Last Will and Testament (LWT) configured on `devices/<id>/status` with retain flag for zero-latency disconnection reporting.
    - Downlink MQTT command execution (`set_relay` GPIO 26, `toggle_led` GPIO 2, `set_interval`, `reboot`, `ota_update`) and ACK publishing.
    - Over-the-Air (OTA) remote firmware flashing via `HTTPUpdate` with pre-flash acknowledgment.
-   - Complete parity across PlatformIO (`firmware/esp32-dht22`) and Arduino IDE (`firmware/arduino-ide`).
+   - Reference PlatformIO ESP32 firmware (`firmware/esp32-dht22`) with SoftAP captive portal and claim-token provisioning.
    - Multi-node Go telemetry simulator (`simulate_nodes.go`) supporting synthetic edge fleets with two-way command ACKs.
 
 6. **[Infrastructure & Containerization](../infra/README.md)**

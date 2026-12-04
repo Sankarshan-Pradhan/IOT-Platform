@@ -343,9 +343,9 @@ export default function MetricGauges({
     else if (tempDiff < -0.05) tempTrend = 'down';
   }
 
-  let tempComfort = 'Comfortable';
-  let tempColor = 'text-emerald-700 bg-emerald-50 border-emerald-200 dark:text-emerald-400 dark:bg-emerald-500/10 dark:border-emerald-500/20';
-  if (currentTemp !== null && !isNaN(currentTemp)) {
+  let tempComfort = 'Awaiting Data';
+  let tempColor = 'text-slate-600 bg-slate-100 border-slate-200 dark:text-slate-400 dark:bg-slate-800 dark:border-slate-700';
+  if (currentTemp !== null && currentTemp !== undefined && !isNaN(currentTemp)) {
     if (currentTemp < 18) {
       tempComfort = 'Cool / Chilly';
       tempColor = 'text-sky-700 bg-sky-50 border-sky-200 dark:text-sky-400 dark:bg-sky-500/10 dark:border-sky-500/20';
@@ -379,9 +379,9 @@ export default function MetricGauges({
     else if (humDiff < -0.1) humTrend = 'down';
   }
 
-  let humComfort = 'Optimal';
-  let humColor = 'text-cyan-700 bg-cyan-50 border-cyan-200 dark:text-cyan-400 dark:bg-cyan-500/10 dark:border-cyan-500/20';
-  if (currentHum !== null && !isNaN(currentHum)) {
+  let humComfort = 'Awaiting Data';
+  let humColor = 'text-slate-600 bg-slate-100 border-slate-200 dark:text-slate-400 dark:bg-slate-800 dark:border-slate-700';
+  if (currentHum !== null && currentHum !== undefined && !isNaN(currentHum)) {
     if (currentHum < 30) {
       humComfort = 'Dry Air';
       humColor = 'text-amber-700 bg-amber-50 border-amber-200 dark:text-amber-400 dark:bg-amber-500/10 dark:border-amber-500/20';
@@ -398,12 +398,13 @@ export default function MetricGauges({
   }
 
   // 3. Signal & Node Health Setup
-  const rssi = payload?.wifi_rssi;
-  const rssiBounds = getAdaptiveBounds(rssi ?? -70, -95, -45, -100, -30, 5);
+  const rssi = payload?.wifi_rssi ?? null;
+  const hasRssi = rssi !== null && rssi !== undefined && !isNaN(rssi);
+  const rssiBounds = getAdaptiveBounds(hasRssi ? rssi : -70, -95, -45, -100, -30, 5);
 
-  let signalLevel = 'Good';
-  let signalBadge = 'text-emerald-700 bg-emerald-50 border-emerald-200 dark:text-emerald-400 dark:bg-emerald-500/10 dark:border-emerald-500/20';
-  if (rssi) {
+  let signalLevel = 'No Signal';
+  let signalBadge = 'text-slate-600 bg-slate-100 border-slate-200 dark:text-slate-400 dark:bg-slate-800 dark:border-slate-700';
+  if (hasRssi) {
     if (rssi >= -50) {
       signalLevel = 'Excellent';
       signalBadge = 'text-emerald-700 bg-emerald-50 border-emerald-200 dark:text-emerald-400 dark:bg-emerald-500/10 dark:border-emerald-500/20';
@@ -463,14 +464,14 @@ export default function MetricGauges({
 
       {/* Gauge 3: Wi-Fi Signal Strength & Health */}
       <SpeedometerGauge
-        value={rssi ?? -70}
+        value={hasRssi ? rssi : null}
         min={rssiBounds.min}
         max={rssiBounds.max}
         unit=" dBm"
         title="Signal Reception"
-        subtitle={payload?.uptime_s ? `Uptime: ${Math.floor(payload.uptime_s / 60)}m` : 'Sampling 5s'}
-        minRecorded={-95}
-        maxRecorded={-45}
+        subtitle={payload?.uptime_s ? `Uptime: ${Math.floor(payload.uptime_s / 60)}m` : (hasRssi ? 'Sampling 5s' : 'Disconnected')}
+        minRecorded={hasRssi ? -95 : null}
+        maxRecorded={hasRssi ? -45 : null}
         statusLabel={signalLevel}
         statusColor={signalBadge}
         trend="steady"

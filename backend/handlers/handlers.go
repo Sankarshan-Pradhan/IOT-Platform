@@ -1938,7 +1938,7 @@ func (h *APIHandler) GetLatestTelemetry(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	// In-memory fallback
+	// In-memory fallback (strictly scoped to resolved device; never fall back to Default Organization)
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	if err == nil && device != nil {
@@ -1946,9 +1946,6 @@ func (h *APIHandler) GetLatestTelemetry(w http.ResponseWriter, r *http.Request) 
 			writeJSON(w, http.StatusOK, lt)
 			return
 		}
-	} else if lt, ok := h.memLatest[deviceKey("", id)]; ok {
-		writeJSON(w, http.StatusOK, lt)
-		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -2282,15 +2279,22 @@ func (h *APIHandler) GetTelemetryHistory(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	// In-memory fallback
+	// In-memory fallback (strictly scoped to resolved device; never leak Default Organization history)
+	if err != nil || device == nil {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"device_id":  id,
+			"tenant_id":  tenantHint,
+			"resolution": resolution,
+			"count":      0,
+			"history":    []models.TelemetryRecord{},
+		})
+		return
+	}
+
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	targetTenant := "a0000000-0000-0000-0000-000000000001"
-	targetDeviceID := id
-	if err == nil && device != nil {
-		targetTenant = device.TenantID
-		targetDeviceID = device.DeviceID
-	}
+	targetTenant := device.TenantID
+	targetDeviceID := device.DeviceID
 	records := h.memHistory[deviceKey(targetTenant, targetDeviceID)]
 	if records == nil {
 		records = make([]models.TelemetryRecord, 0)
@@ -2558,6 +2562,15 @@ func (h *APIHandler) processTelemetryWithDevice(tenantID, channelID, deviceID st
 		}
 	}
 
+	// Extract optional reported firmware_version from telemetry payload
+	var reportedFW string
+	var payloadMap map[string]interface{}
+	if err := json.Unmarshal(payloadData, &payloadMap); err == nil {
+		if fw, ok := payloadMap["firmware_version"].(string); ok {
+			reportedFW = strings.TrimSpace(fw)
+		}
+	}
+
 	// 1. Thread-safe in-memory cache update keyed by tenant+device
 	now := time.Now().UTC()
 	k := deviceKey(tenantID, deviceID)
@@ -2567,8 +2580,14 @@ func (h *APIHandler) processTelemetryWithDevice(tenantID, channelID, deviceID st
 	if !exists {
 		if resolveErr == nil && existingDevPtr != nil {
 			existingDev = *existingDevPtr
-			shouldUpdateDeviceDB = existingDev.Status != "online" || (channelID != "" && existingDev.ChannelID != channelID) || now.Sub(existingDev.UpdatedAt) >= 10*time.Second
+			shouldUpdateDeviceDB = existingDev.Status != "online" ||
+				(channelID != "" && existingDev.ChannelID != channelID) ||
+				(reportedFW != "" && existingDev.FirmwareVersion != reportedFW) ||
+				now.Sub(existingDev.UpdatedAt) >= 10*time.Second
 			existingDev.Status = "online"
+			if reportedFW != "" {
+				existingDev.FirmwareVersion = reportedFW
+			}
 			if shouldUpdateDeviceDB {
 				existingDev.UpdatedAt = now
 			}
@@ -2578,6 +2597,10 @@ func (h *APIHandler) processTelemetryWithDevice(tenantID, channelID, deviceID st
 		} else {
 			shouldUpdateDeviceDB = true
 			rawTok := generateSecureToken(deviceID)
+			fwVer := "v1.0.0"
+			if reportedFW != "" {
+				fwVer = reportedFW
+			}
 			existingDev = models.Device{
 				ID:              deviceID,
 				TenantID:        tenantID,
@@ -2588,20 +2611,25 @@ func (h *APIHandler) processTelemetryWithDevice(tenantID, channelID, deviceID st
 				Status:          "online",
 				AuthToken:       maskDeviceToken(rawTok),
 				AuthTokenHash:   hashDeviceToken(rawTok),
-				FirmwareVersion: "v1.0.0",
+				FirmwareVersion: fwVer,
 				Metadata:        json.RawMessage(`{}`),
 				CreatedAt:       now,
 				UpdatedAt:       now,
 			}
 		}
 	} else {
-		shouldUpdateDeviceDB = existingDev.Status != "online" || (channelID != "" && existingDev.ChannelID != channelID) || now.Sub(existingDev.UpdatedAt) >= 10*time.Second
+		shouldUpdateDeviceDB = existingDev.Status != "online" ||
+			(channelID != "" && existingDev.ChannelID != channelID) ||
+			(reportedFW != "" && existingDev.FirmwareVersion != reportedFW) ||
+			now.Sub(existingDev.UpdatedAt) >= 10*time.Second
 		existingDev.Status = "online"
+		if reportedFW != "" {
+			existingDev.FirmwareVersion = reportedFW
+		} else if existingDev.FirmwareVersion == "" {
+			existingDev.FirmwareVersion = "v1.0.0"
+		}
 		if shouldUpdateDeviceDB {
 			existingDev.UpdatedAt = now
-		}
-		if existingDev.FirmwareVersion == "" {
-			existingDev.FirmwareVersion = "v1.0.0"
 		}
 		if channelID != "" {
 			existingDev.ChannelID = channelID
@@ -2647,8 +2675,12 @@ func (h *APIHandler) processTelemetryWithDevice(tenantID, channelID, deviceID st
 	if h.isDBReady() {
 		if resolveErr == nil {
 			if shouldUpdateDeviceDB {
-				if channelID != "" {
+				if channelID != "" && reportedFW != "" {
+					_, _ = h.DB.Exec(`UPDATE devices SET status = 'online', channel_id = $3, firmware_version = $4, updated_at = NOW() WHERE tenant_id = $1 AND device_id = $2`, tenantID, deviceID, channelID, reportedFW)
+				} else if channelID != "" {
 					_, _ = h.DB.Exec(`UPDATE devices SET status = 'online', channel_id = $3, updated_at = NOW() WHERE tenant_id = $1 AND device_id = $2`, tenantID, deviceID, channelID)
+				} else if reportedFW != "" {
+					_, _ = h.DB.Exec(`UPDATE devices SET status = 'online', firmware_version = $3, updated_at = NOW() WHERE tenant_id = $1 AND device_id = $2`, tenantID, deviceID, reportedFW)
 				} else {
 					_, _ = h.DB.Exec(`UPDATE devices SET status = 'online', updated_at = NOW() WHERE tenant_id = $1 AND device_id = $2`, tenantID, deviceID)
 				}
@@ -2818,6 +2850,13 @@ func (h *APIHandler) DeleteDevice(w http.ResponseWriter, r *http.Request) {
 	delete(h.memHistory, k)
 	h.mu.Unlock()
 
+	if h.redisCache != nil {
+		h.redisCache.DeleteLatestTelemetry(dev.TenantID, businessDevID)
+		if id != businessDevID {
+			h.redisCache.DeleteLatestTelemetry(dev.TenantID, id)
+		}
+	}
+
 	if h.isDBReady() {
 		_, _ = h.DB.Exec("DELETE FROM devices WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $3)", dev.TenantID, id, businessDevID)
 		_, _ = h.DB.Exec("DELETE FROM latest_telemetry WHERE tenant_id::text = $1 AND (device_id = $2 OR device_id = $3)", dev.TenantID, id, businessDevID)
@@ -2846,6 +2885,10 @@ func (h *APIHandler) ResetDevices(w http.ResponseWriter, r *http.Request) {
 	h.memLatest = make(map[string]models.LatestTelemetry)
 	h.memHistory = make(map[string][]models.TelemetryRecord)
 	h.mu.Unlock()
+
+	if h.redisCache != nil {
+		_ = h.redisCache.FlushAll()
+	}
 
 	if h.isDBReady() {
 		_, _ = h.DB.Exec("DELETE FROM latest_telemetry")
@@ -3131,9 +3174,11 @@ func (h *APIHandler) ProcessCommandAckForTenant(tenantID, deviceID string, paylo
 
 	if h.sseBroker != nil {
 		h.sseBroker.BroadcastTenant(ackTenantID, "command_ack", map[string]interface{}{
+			"id":         ack.CommandID,
 			"command_id": ack.CommandID,
 			"device_id":  ack.DeviceID,
 			"status":     ack.Status,
+			"response":   ack.Result,
 			"result":     ack.Result,
 			"ack_at":     now,
 			"tenant_id":  ackTenantID,
@@ -3365,6 +3410,10 @@ func (h *APIHandler) SendCommand(w http.ResponseWriter, r *http.Request) {
 		} else if err := h.mqttPub.PublishCommand(dev.DeviceID, mqttPayload); err != nil {
 			log.Printf("[MQTT] Notice: Command published locally (%v)", err)
 		}
+	}
+
+	if h.sseBroker != nil {
+		h.sseBroker.BroadcastTenant(cmd.TenantID, "command_sent", cmd)
 	}
 
 	writeJSON(w, http.StatusAccepted, map[string]interface{}{

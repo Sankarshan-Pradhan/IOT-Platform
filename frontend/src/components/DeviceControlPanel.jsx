@@ -16,16 +16,30 @@ import {
   Cpu,
   UploadCloud,
   Copy,
-  Check
+  Check,
+  Trash2,
+  FileCode
 } from 'lucide-react';
 import { 
   sendDeviceCommand, 
   fetchDeviceCommands, 
   regenerateDeviceToken, 
-  triggerDeviceOTA 
+  triggerDeviceOTA,
+  fetchFirmwares,
+  uploadFirmware,
+  deleteFirmware
 } from '../api';
 
-export default function DeviceControlPanel({ deviceId, tenantId, activeDeviceName, authToken, onTokenRotated }) {
+export default function DeviceControlPanel({
+  deviceId,
+  tenantId,
+  activeDeviceName,
+  authToken,
+  firmwareVersion,
+  latestCommandEvent,
+  onTokenRotated,
+  onOtaDispatched,
+}) {
   const [relayState, setRelayState] = useState(false);
   const [ledState, setLedState] = useState(false);
   const [samplingInterval, setSamplingInterval] = useState(5000);
@@ -35,6 +49,16 @@ export default function DeviceControlPanel({ deviceId, tenantId, activeDeviceNam
   const [isFactoryResetModalOpen, setIsFactoryResetModalOpen] = useState(false);
   const [isOtaModalOpen, setIsOtaModalOpen] = useState(false);
   const [targetOtaVersion, setTargetOtaVersion] = useState('v1.1.0');
+  const [customOtaUrl, setCustomOtaUrl] = useState('');
+  const [firmwares, setFirmwares] = useState([]);
+  const [selectedFirmwareId, setSelectedFirmwareId] = useState('');
+  const [isLoadingFirmwares, setIsLoadingFirmwares] = useState(false);
+  const [isUploadingFirmware, setIsUploadingFirmware] = useState(false);
+  const [uploadBinFile, setUploadBinFile] = useState(null);
+  const [uploadVersion, setUploadVersion] = useState('v1.1.0');
+  const [uploadDeviceType, setUploadDeviceType] = useState('esp32');
+  const [uploadDescription, setUploadDescription] = useState('');
+  const [otaModalError, setOtaModalError] = useState('');
   const [tokenCopied, setTokenCopied] = useState(false);
   const [statusMessage, setStatusMessage] = useState(null);
   const [currentToken, setCurrentToken] = useState(authToken || '');
@@ -43,6 +67,25 @@ export default function DeviceControlPanel({ deviceId, tenantId, activeDeviceNam
     setCurrentToken(authToken || '');
   }, [authToken, deviceId]);
 
+  const syncHardwareStateFromCommands = useCallback((cmdList) => {
+    if (!Array.isArray(cmdList) || cmdList.length === 0) return;
+
+    const latestRelay = cmdList.find((c) => c.action === 'set_relay' && c.payload);
+    if (latestRelay?.payload && typeof latestRelay.payload.state === 'boolean') {
+      setRelayState(latestRelay.payload.state);
+    }
+
+    const latestLed = cmdList.find((c) => c.action === 'toggle_led' && c.payload);
+    if (latestLed?.payload && typeof latestLed.payload.state === 'boolean') {
+      setLedState(latestLed.payload.state);
+    }
+
+    const latestInterval = cmdList.find((c) => c.action === 'set_interval' && c.payload);
+    if (latestInterval?.payload && typeof latestInterval.payload.interval_ms === 'number') {
+      setSamplingInterval(latestInterval.payload.interval_ms);
+    }
+  }, []);
+
   // Load recent command history for this device
   const loadCommands = useCallback(async () => {
     if (!deviceId) return;
@@ -50,17 +93,76 @@ export default function DeviceControlPanel({ deviceId, tenantId, activeDeviceNam
       const data = await fetchDeviceCommands(deviceId);
       if (Array.isArray(data)) {
         setCommands(data);
+        syncHardwareStateFromCommands(data);
       }
     } catch (err) {
       console.warn('[DeviceControl] Error fetching commands:', err);
     }
-  }, [deviceId]);
+  }, [deviceId, syncHardwareStateFromCommands]);
 
   useEffect(() => {
+    setRelayState(false);
+    setLedState(false);
+    setSamplingInterval(5000);
     loadCommands();
-    const interval = setInterval(loadCommands, 4000);
+    const interval = setInterval(loadCommands, 15000);
     return () => clearInterval(interval);
   }, [loadCommands]);
+
+  // Real-time SSE updates for command_sent and command_ack
+  useEffect(() => {
+    if (!latestCommandEvent || !deviceId) return;
+    const evt = latestCommandEvent.data;
+    if (!evt || evt.device_id !== deviceId) return;
+
+    if (latestCommandEvent.type === 'command_sent' && evt.id) {
+      setCommands((prev) => {
+        const filtered = prev.filter((c) => c.id !== evt.id);
+        const updated = [evt, ...filtered];
+        syncHardwareStateFromCommands(updated);
+        return updated;
+      });
+    } else if (latestCommandEvent.type === 'command_ack') {
+      const targetId = evt.command_id || evt.id;
+      if (!targetId) return;
+      setCommands((prev) => {
+        const exists = prev.some((c) => c.id === targetId);
+        if (!exists) return prev;
+        return prev.map((c) =>
+          c.id === targetId
+            ? {
+                ...c,
+                status: evt.status || 'ACKNOWLEDGED',
+                response: evt.result || evt.response || c.response,
+                ack_at: evt.ack_at || new Date().toISOString(),
+              }
+            : c
+        );
+      });
+    }
+  }, [latestCommandEvent, deviceId, syncHardwareStateFromCommands]);
+
+  const loadFirmwarePackages = useCallback(async () => {
+    setIsLoadingFirmwares(true);
+    try {
+      const list = await fetchFirmwares();
+      setFirmwares(list);
+      if (list.length > 0) {
+        setSelectedFirmwareId((prev) => (prev && list.some((f) => f.id === prev) ? prev : list[0].id));
+      } else {
+        setSelectedFirmwareId('');
+      }
+    } finally {
+      setIsLoadingFirmwares(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isOtaModalOpen) {
+      setOtaModalError('');
+      loadFirmwarePackages();
+    }
+  }, [isOtaModalOpen, loadFirmwarePackages]);
 
   const handleSendCommand = async (action, payload = {}) => {
     if (!deviceId) return;
@@ -161,15 +263,67 @@ export default function DeviceControlPanel({ deviceId, tenantId, activeDeviceNam
     }
   };
 
+  const handleUploadFirmware = async (e) => {
+    e.preventDefault();
+    if (!uploadBinFile) {
+      setOtaModalError('Please choose a compiled .bin firmware file to upload.');
+      return;
+    }
+    setOtaModalError('');
+    setIsUploadingFirmware(true);
+    try {
+      const formData = new FormData();
+      formData.append('binary', uploadBinFile);
+      formData.append('version', uploadVersion.trim() || 'v1.1.0');
+      formData.append('device_type', uploadDeviceType.trim() || 'esp32');
+      if (uploadDescription.trim()) {
+        formData.append('description', uploadDescription.trim());
+      }
+      const res = await uploadFirmware(formData);
+      const uploaded = res?.firmware;
+      setUploadBinFile(null);
+      setUploadDescription('');
+      await loadFirmwarePackages();
+      if (uploaded?.id) {
+        setSelectedFirmwareId(uploaded.id);
+      }
+    } catch (err) {
+      setOtaModalError(err.message || 'Firmware upload failed');
+    } finally {
+      setIsUploadingFirmware(false);
+    }
+  };
+
+  const handleDeleteFirmware = async (fwId) => {
+    setOtaModalError('');
+    try {
+      await deleteFirmware(fwId);
+      await loadFirmwarePackages();
+    } catch (err) {
+      setOtaModalError(err.message || 'Failed deleting firmware package');
+    }
+  };
+
   const handleDispatchOTA = async () => {
+    const selectedFw = firmwares.find((f) => f.id === selectedFirmwareId);
+    const otaPayload = selectedFw
+      ? { version: selectedFw.version, filename: selectedFw.filename }
+      : {
+          version: targetOtaVersion.trim() || 'v1.1.0',
+          ...(customOtaUrl.trim() ? { firmware_url: customOtaUrl.trim() } : {}),
+        };
+
     setIsOtaModalOpen(false);
     setIsLoading(true);
     setStatusMessage(null);
     try {
-      await triggerDeviceOTA(deviceId, { version: targetOtaVersion });
+      await triggerDeviceOTA(deviceId, otaPayload);
+      if (onOtaDispatched) {
+        onOtaDispatched(deviceId, otaPayload.version);
+      }
       setStatusMessage({
         type: 'success',
-        text: `OTA firmware flashing command (${targetOtaVersion}) dispatched to node.`,
+        text: `OTA firmware flashing command (${otaPayload.version}) dispatched to node.`,
       });
       await loadCommands();
       setTimeout(() => setStatusMessage(null), 5000);
@@ -376,8 +530,8 @@ export default function DeviceControlPanel({ deviceId, tenantId, activeDeviceNam
                 <Cpu className="w-3.5 h-3.5 text-emerald-600" />
                 Edge Auth & OTA
               </span>
-              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-                v1.0.0
+              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 max-w-[120px] truncate" title={firmwareVersion || 'v1.0.0'}>
+                {firmwareVersion || 'v1.0.0'}
               </span>
             </div>
             <h4 className="text-xs font-bold text-slate-800">Token & Firmware Flashing</h4>
@@ -554,37 +708,189 @@ export default function DeviceControlPanel({ deviceId, tenantId, activeDeviceNam
       {/* OTA Firmware Flashing Modal */}
       {isOtaModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-sm w-full p-5 space-y-4">
-            <div className="flex items-center gap-3 text-indigo-600">
-              <UploadCloud className="w-6 h-6" />
-              <h4 className="text-sm font-bold text-slate-900">Over-the-Air Firmware Flash</h4>
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full p-5 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-3 text-indigo-600">
+                <UploadCloud className="w-6 h-6" />
+                <div>
+                  <h4 className="text-sm font-bold text-slate-900">Over-the-Air Firmware Flash</h4>
+                  <p className="text-[11px] text-slate-500">
+                    Target node: <strong className="font-semibold text-slate-800">{deviceId}</strong> ({firmwareVersion || 'v1.0.0'})
+                  </p>
+                </div>
+              </div>
             </div>
-            <p className="text-xs text-slate-600">
-              Dispatch an automated OTA firmware upgrade to ESP32 node <strong className="font-bold text-slate-900">{deviceId}</strong>.
-            </p>
+
+            {otaModalError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-medium">
+                {otaModalError}
+              </div>
+            )}
+
+            {/* 1. Uploaded Firmware Repository Picker */}
             <div className="space-y-2">
-              <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Target Firmware Version</label>
+              <div className="flex items-center justify-between">
+                <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Uploaded Firmware Packages (.bin)
+                </label>
+                <button
+                  type="button"
+                  onClick={loadFirmwarePackages}
+                  className="text-[11px] font-semibold text-indigo-600 hover:underline flex items-center gap-1"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isLoadingFirmwares ? 'animate-spin' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+              </div>
+
+              {firmwares.length === 0 ? (
+                <div className="p-3 rounded-xl border border-dashed border-slate-200 text-center text-xs text-slate-400">
+                  No firmware `.bin` packages uploaded yet. Upload one below or enter a custom version/URL.
+                </div>
+              ) : (
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {firmwares.map((fw) => {
+                    const isSelected = selectedFirmwareId === fw.id;
+                    return (
+                      <div
+                        key={fw.id}
+                        onClick={() => setSelectedFirmwareId(isSelected ? '' : fw.id)}
+                        className={`p-2.5 rounded-xl border cursor-pointer flex items-center justify-between gap-2 transition ${
+                          isSelected
+                            ? 'bg-indigo-50/70 border-indigo-400 ring-1 ring-indigo-400/40'
+                            : 'bg-slate-50/60 border-slate-200 hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="min-w-0 flex items-center gap-2">
+                          <FileCode className={`w-4 h-4 flex-shrink-0 ${isSelected ? 'text-indigo-600' : 'text-slate-400'}`} />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-bold text-slate-900">{fw.version}</span>
+                              <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-white border border-slate-200 text-slate-600">
+                                {fw.device_type}
+                              </span>
+                              <span className="text-[10px] text-slate-400">
+                                {(fw.size_bytes / 1024).toFixed(1)} KB
+                              </span>
+                            </div>
+                            <p className="text-[10px] font-mono text-slate-500 truncate">{fw.filename}</p>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (window.confirm(`Delete firmware package ${fw.filename}?`)) {
+                              handleDeleteFirmware(fw.id);
+                            }
+                          }}
+                          className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition flex-shrink-0"
+                          title="Delete firmware package"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* 2. Upload New .bin Binary */}
+            <form onSubmit={handleUploadFirmware} className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                Upload New Firmware Binary
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={uploadVersion}
+                  onChange={(e) => setUploadVersion(e.target.value)}
+                  placeholder="Version (e.g. v1.1.0)"
+                  className="text-xs font-mono p-2 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+                <input
+                  type="text"
+                  value={uploadDeviceType}
+                  onChange={(e) => setUploadDeviceType(e.target.value)}
+                  placeholder="Device type (esp32)"
+                  className="text-xs font-mono p-2 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
               <input
                 type="text"
-                value={targetOtaVersion}
-                onChange={(e) => setTargetOtaVersion(e.target.value)}
-                placeholder="e.g. v1.1.0"
-                className="w-full text-xs font-mono p-2 rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                value={uploadDescription}
+                onChange={(e) => setUploadDescription(e.target.value)}
+                placeholder="Release notes (optional)"
+                className="w-full text-xs p-2 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
-            </div>
-            <div className="flex items-center justify-end gap-2 pt-2">
+              <div className="flex items-center justify-between gap-2">
+                <input
+                  type="file"
+                  accept=".bin"
+                  onChange={(e) => setUploadBinFile(e.target.files?.[0] || null)}
+                  className="text-[11px] text-slate-600 file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:text-[11px] file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 min-w-0 flex-1"
+                />
+                <button
+                  type="submit"
+                  disabled={isUploadingFirmware || !uploadBinFile}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold disabled:opacity-40 whitespace-nowrap"
+                >
+                  {isUploadingFirmware ? 'Uploading...' : 'Upload .bin'}
+                </button>
+              </div>
+            </form>
+
+            {/* 3. Custom Version / URL Fallback (when no uploaded package selected) */}
+            {!selectedFirmwareId && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                <div>
+                  <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
+                    Manual Version
+                  </label>
+                  <input
+                    type="text"
+                    value={targetOtaVersion}
+                    onChange={(e) => setTargetOtaVersion(e.target.value)}
+                    placeholder="e.g. v1.1.0"
+                    className="w-full text-xs font-mono p-2 rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">
+                    Custom URL (Optional)
+                  </label>
+                  <input
+                    type="url"
+                    value={customOtaUrl}
+                    onChange={(e) => setCustomOtaUrl(e.target.value)}
+                    placeholder="http://.../firmware.bin"
+                    className="w-full text-xs font-mono p-2 rounded-lg border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
               <button
+                type="button"
                 onClick={() => setIsOtaModalOpen(false)}
                 className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-100"
               >
                 Cancel
               </button>
               <button
+                type="button"
                 onClick={handleDispatchOTA}
                 className="px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm flex items-center gap-1.5"
               >
                 <UploadCloud className="w-3.5 h-3.5" />
-                <span>Dispatch OTA Flash</span>
+                <span>
+                  {selectedFirmwareId
+                    ? `Flash ${firmwares.find((f) => f.id === selectedFirmwareId)?.version || 'Selected'}`
+                    : 'Dispatch OTA Flash'}
+                </span>
               </button>
             </div>
           </div>

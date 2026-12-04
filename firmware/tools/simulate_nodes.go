@@ -89,7 +89,11 @@ func main() {
 				log.Fatalf("Failed claiming node %s via %s: %v", devID, *backendURL, err)
 			}
 			nodes[i] = *claimed
-			log.Printf("[CLAIM] Provisioned %s in tenant %s (token: %s...)", claimed.DeviceID, claimed.TenantID, claimed.AuthToken[:12])
+			tokPreview := claimed.AuthToken
+			if len(tokPreview) > 12 {
+				tokPreview = tokPreview[:12]
+			}
+			log.Printf("[CLAIM] Provisioned %s in tenant %s (token: %s...)", claimed.DeviceID, claimed.TenantID, tokPreview)
 		} else {
 			nodes[i] = simNode{
 				DeviceID:  devID,

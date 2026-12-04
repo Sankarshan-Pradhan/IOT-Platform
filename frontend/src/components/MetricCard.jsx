@@ -40,8 +40,8 @@ export function TemperatureCard({
     else if (diff < -0.05) trend = 'down';
   }
 
-  let comfort = 'Comfortable';
-  let comfortColor = 'text-emerald-700 bg-emerald-50 border-emerald-200 dark:text-emerald-400 dark:bg-emerald-500/10 dark:border-emerald-500/20';
+  let comfort = 'Awaiting Data';
+  let comfortColor = 'text-slate-600 bg-slate-100 border-slate-200 dark:text-slate-400 dark:bg-slate-800 dark:border-slate-700';
   if (hasValue) {
     if (valueC < 18) {
       comfort = 'Cool / Chilly';
@@ -138,8 +138,8 @@ export function HumidityCard({
     else if (diff < -0.1) trend = 'down';
   }
 
-  let comfort = 'Optimal';
-  let comfortColor = 'text-cyan-700 bg-cyan-50 border-cyan-200 dark:text-cyan-400 dark:bg-cyan-500/10 dark:border-cyan-500/20';
+  let comfort = 'Awaiting Data';
+  let comfortColor = 'text-slate-600 bg-slate-100 border-slate-200 dark:text-slate-400 dark:bg-slate-800 dark:border-slate-700';
   if (hasValue) {
     if (valuePct < 30) {
       comfort = 'Dry Air';
@@ -220,8 +220,9 @@ export function SignalHealthCard({
   payload,
   deviceId,
   lastSeenTime,
+  isOnline = false,
 }) {
-  const rssi = payload?.wifi_rssi;
+  const rssi = isOnline || payload?.wifi_rssi ? payload?.wifi_rssi : undefined;
   const seq = payload?.seq;
   const uptimeS = payload?.uptime_s;
 
@@ -235,7 +236,7 @@ export function SignalHealthCard({
     return `${secs}s`;
   };
 
-  let signalLevel = 'Good';
+  let signalLevel = isOnline ? 'Awaiting RSSI' : 'Disconnected';
   if (rssi) {
     if (rssi >= -50) signalLevel = 'Excellent';
     else if (rssi >= -65) signalLevel = 'Good';
@@ -250,7 +251,11 @@ export function SignalHealthCard({
       <div>
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2">
-            <div className="p-2 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/25">
+            <div className={`p-2 rounded-xl border ${
+              isOnline
+                ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/25'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-400 border-slate-200 dark:border-slate-700'
+            }`}>
               <Radio className="w-5 h-5" />
             </div>
             <div>
@@ -261,9 +266,13 @@ export function SignalHealthCard({
             </div>
           </div>
 
-          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full border text-emerald-700 bg-emerald-50 border-emerald-200 dark:text-emerald-400 dark:bg-emerald-500/10 dark:border-emerald-500/20 flex items-center gap-1">
+          <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border flex items-center gap-1 ${
+            isOnline
+              ? 'text-emerald-700 bg-emerald-50 border-emerald-200 dark:text-emerald-400 dark:bg-emerald-500/10 dark:border-emerald-500/20'
+              : 'text-slate-600 bg-slate-100 border-slate-200 dark:text-slate-400 dark:bg-slate-800 dark:border-slate-700'
+          }`}>
             <ShieldCheck className="w-3 h-3" />
-            Active
+            {isOnline ? 'Active' : 'Offline'}
           </span>
         </div>
 
@@ -277,8 +286,10 @@ export function SignalHealthCard({
               </span>
               <span className="text-xs text-slate-400 font-mono">dBm</span>
             </div>
-            <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium mt-0.5 block">
-              {rssi ? `${signalLevel}` : 'WiFi Ready'}
+            <span className={`text-[11px] font-medium mt-0.5 block ${
+              rssi ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400 dark:text-slate-500'
+            }`}>
+              {signalLevel}
             </span>
           </div>
 
@@ -288,7 +299,7 @@ export function SignalHealthCard({
               {formatUptime(uptimeS)}
             </div>
             <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono mt-0.5 block">
-              {seq ? `Packet #${seq}` : 'Sampling 5s'}
+              {seq ? `Packet #${seq}` : isOnline ? 'Sampling 5s' : 'No live packets'}
             </span>
           </div>
         </div>
@@ -298,7 +309,7 @@ export function SignalHealthCard({
       <div className="pt-3 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 font-mono">
         <span>Cadence: <strong>5.0s</strong></span>
         <span className="text-slate-600 dark:text-slate-300">
-          {lastSeenTime ? new Date(lastSeenTime).toLocaleTimeString() : 'Awaiting packet'}
+          {lastSeenTime ? new Date(lastSeenTime).toLocaleTimeString() : isOnline ? 'Awaiting packet' : 'Disconnected'}
         </span>
       </div>
     </div>

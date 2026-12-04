@@ -215,6 +215,59 @@ func (h *APIHandler) GetFirmwareBinary(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, safeFilename, fileInfo.ModTime(), file)
 }
 
+// DeleteFirmware handles DELETE /api/v1/ota/firmware/{id}
+// Removes a firmware package record and its stored .bin binary from disk.
+func (h *APIHandler) DeleteFirmware(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "Firmware ID is required")
+		return
+	}
+
+	var filename string
+	found := false
+
+	if h.isDBReady() {
+		err := h.DB.QueryRow("SELECT filename FROM firmware_packages WHERE id = $1", id).Scan(&filename)
+		if err == nil {
+			found = true
+			_, _ = h.DB.Exec("DELETE FROM firmware_packages WHERE id = $1", id)
+		}
+	}
+
+	h.mu.Lock()
+	if fw, ok := h.memFirmwares[id]; ok {
+		if filename == "" {
+			filename = fw.Filename
+		}
+		delete(h.memFirmwares, id)
+		found = true
+	}
+	h.mu.Unlock()
+
+	if !found {
+		writeError(w, http.StatusNotFound, "Firmware package not found")
+		return
+	}
+
+	if filename != "" {
+		safeFilename := filepath.Clean(filepath.Base(filename))
+		_ = os.Remove(filepath.Join(firmwareStorageDir, safeFilename))
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":  "success",
+		"id":      id,
+		"message": "Firmware package deleted successfully",
+	})
+}
+
 // TriggerDeviceOTA handles POST /api/v1/devices/{id}/ota
 // Dispatches an OTA update command to the device via MQTT.
 func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
@@ -248,6 +301,21 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.Version == "" && req.Filename != "" {
+		if h.isDBReady() {
+			_ = h.DB.QueryRow("SELECT version FROM firmware_packages WHERE filename = $1 ORDER BY created_at DESC LIMIT 1", filepath.Base(req.Filename)).Scan(&req.Version)
+		}
+		if req.Version == "" {
+			h.mu.RLock()
+			for _, fw := range h.memFirmwares {
+				if fw.Filename == filepath.Base(req.Filename) {
+					req.Version = fw.Version
+					break
+				}
+			}
+			h.mu.RUnlock()
+		}
+	}
 	if req.Version == "" {
 		req.Version = "v1.1.0"
 	}

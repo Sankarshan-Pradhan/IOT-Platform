@@ -76,9 +76,7 @@ Edit `include/config.h`:
 
 ---
 
-## Flashing & Uploading
-
-### Option A: Using PlatformIO (Recommended)
+## Flashing & Uploading (PlatformIO)
 
 1. Open `D:\iot-platform` in VS Code with the PlatformIO extension installed, or use the PlatformIO CLI.
 2. Build the project:
@@ -94,18 +92,6 @@ Edit `include/config.h`:
    ```bash
    pio device monitor -b 115200
    ```
-
-### Option B: Using Arduino IDE
-
-1. Open `firmware/arduino-ide/esp32_dht22/esp32_dht22.ino`.
-2. Install required libraries via **Sketch -> Include Library -> Manage Libraries**:
-   - `DHT sensor library` by Adafruit
-   - `Adafruit Unified Sensor` by Adafruit
-   - `PubSubClient` by Nick O'Leary
-   - `ArduinoJson` by Benoit Blanchon (v6 or v7)
-3. Select your board under **Tools -> Board -> ESP32 Arduino -> ESP32 Dev Module**.
-4. Select the correct COM port under **Tools -> Port**.
-5. Click **Upload**.
 
 ---
 

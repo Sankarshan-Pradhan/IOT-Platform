@@ -27,6 +27,15 @@
 #include <Preferences.h>
 #include "config.h"
 
+#ifndef MQTT_USER
+#define MQTT_USER ""
+#endif
+#ifndef MQTT_PASSWORD
+#define MQTT_PASSWORD ""
+#endif
+#ifndef MQTT_TOPIC_PREFIX
+#define MQTT_TOPIC_PREFIX "devices"
+#endif
 #ifndef BACKEND_HOST
 #define BACKEND_HOST MQTT_BROKER
 #endif
@@ -355,7 +364,7 @@ bool provisionViaClaimToken() {
     reqDoc["device_type"]      = "ESP32 + DHT22";
     reqDoc["firmware_version"] = FIRMWARE_VERSION;
 
-    char reqBody[320];
+    String reqBody;
     serializeJson(reqDoc, reqBody);
 
     Serial.printf("[PROVISION] Claiming device at %s (MAC: %s)...\n", claimUrl.c_str(), WiFi.macAddress().c_str());
@@ -602,9 +611,12 @@ void maintainMQTTConnection() {
 // Downlink MQTT Message Callback (Two-Way Device Control & Actuation)
 // ------------------------------------------------------------------------------
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
-    char payloadStr[length + 1];
-    memcpy(payloadStr, payload, length);
-    payloadStr[length] = '\0';
+    char payloadStr[768];
+    const size_t copyLen = (length < sizeof(payloadStr) - 1) ? (size_t)length : (sizeof(payloadStr) - 1);
+    if (copyLen > 0 && payload != nullptr) {
+        memcpy(payloadStr, payload, copyLen);
+    }
+    payloadStr[copyLen] = '\0';
 
     Serial.printf("[COMMAND] Received on %s: %s\n", topic, payloadStr);
 
@@ -754,18 +766,19 @@ void publishTelemetry() {
     if (runtimeAuthToken.length() > 0) {
         doc["auth_token"] = runtimeAuthToken;
     }
-    doc["temperature_c"] = temperature;
-    doc["humidity_pct"]  = humidity;
-    doc["seq"]           = ++messageSequence;
+    doc["temperature_c"]    = temperature;
+    doc["humidity_pct"]     = humidity;
+    doc["firmware_version"] = FIRMWARE_VERSION;
+    doc["seq"]              = ++messageSequence;
     doc["uptime_s"]      = millis() / 1000;
     doc["wifi_rssi"]     = WiFi.RSSI();
 
-    char payloadBuffer[384];
+    String payloadBuffer;
     serializeJson(doc, payloadBuffer);
 
     bool success = false;
     if (mqttClient.connected()) {
-        success = mqttClient.publish(telemetryTopic, payloadBuffer);
+        success = mqttClient.publish(telemetryTopic, payloadBuffer.c_str());
         if (success) {
             Serial.printf("[MQTT] [%lu s] Temp: %.1f C | Humidity: %.1f %% | RSSI: %d dBm | Topic: %s\n",
                           millis() / 1000, temperature, humidity, WiFi.RSSI(), telemetryTopic);

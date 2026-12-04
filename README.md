@@ -130,8 +130,8 @@ Click **Add Device** to open the 3-tab device modal (`AddDeviceModal.jsx`):
 - **Existing (Channel Assignment)**:
   - On any channel card, click **Add Device**, pick an existing workspace sensor under the **Existing** tab, and click **Assign Device to Channel** (or click `x` on a channel badge to unlink).
 
-### Step 5: Connect Physical Hardware (ESP32 via Arduino IDE or PlatformIO)
-1. Connect your ESP32 via USB and open either `firmware/arduino-ide/esp32_dht22/esp32_dht22.ino` in **Arduino IDE** (installing `DHT sensor library`, `Adafruit Unified Sensor`, `PubSubClient`, and `ArduinoJson`) or `firmware/esp32-dht22` in **PlatformIO**.
+### Step 5: Connect Physical Hardware (ESP32 via PlatformIO)
+1. Connect your ESP32 via USB and open `firmware/esp32-dht22` in **PlatformIO** (or use your own firmware targeting the platform's HTTP/MQTT/Claim protocol).
 2. Set `MQTT_BROKER` in `config.h` to your host machine's LAN IP (`192.168.x.x`).
 3. Upload the firmware, then either:
    - Connect to the ESP32 SoftAP **`IoT-Setup-XXXX`** (default pass: `iot-setup-2026`), open `http://192.168.4.1`, enter Wi-Fi + Server IP + your **Claim Token** (`prov_...`) or manual device token, and click **Save & Provision Device**; **or**
@@ -141,10 +141,11 @@ Click **Add Device** to open the 3-tab device modal (`AddDeviceModal.jsx`):
 ### Step 6: Live Telemetry Visualization
 - Navigate to **Live Dashboard**.
 - Pick any device in the top **Active Sensors** selector strip.
-- View **Live Metric Cards** or switch to **Auto-Scaling Radial Gauges** (Temperature, Humidity, Heat Index with dynamic headroom padding).
+- **Offline Privacy Guard:** When a device is `offline` (no hardware connected), previously stored readings are hidden (`No Device Connected (Offline)`) so stale metrics are never presented as live data. Click **View Stored History** anytime to inspect archived database records, or connect your ESP32 to stream live metrics automatically.
+- View **Live Metric Cards** or switch to **Auto-Scaling Radial Gauges** (Temperature, Humidity, Signal Reception with dynamic headroom padding).
 - Your visualization preferences (Card vs Gauge, and Line vs Area vs Stepped vs Bar chart) **persist in `localStorage`**.
 - Analyze **Interactive Charts** (continuous 5s updates + zero-latency SSE).
-- Toggle **Compare Mode** to evaluate two sensors side-by-side with synchronized historical telemetry downsampling and zero-latency SSE live updates.
+- Toggle **Compare Mode** to evaluate two online sensors side-by-side with synchronized historical telemetry downsampling and zero-latency SSE live updates.
 - Export sensor datasets to **CSV** or **JSON** with one click.
 
 ---
@@ -156,7 +157,9 @@ Click **Add Device** to open the 3-tab device modal (`AddDeviceModal.jsx`):
 ### The Problem It Solves
 Imagine an ESP32 mounted 15 feet high on a factory ceiling or sealed inside a waterproof box. If you need to fix a bug or change calculation logic:
 - **Without OTA**: You have to bring a ladder and a laptop, climb up, plug in a USB cable, and re-flash the board.
-- **With OTA**: You compile your code on your laptop, upload the `.bin` file to the platform dashboard, and click **Trigger OTA**. The ESP32 downloads the update over Wi-Fi, flashes its own memory, and restarts in 10 seconds!
+- **With OTA**: You compile your code on your laptop, upload the `.bin` file in **Live Dashboard → Device Actuation & Downlink Control → Flash OTA** (enter **Version**, **Device Type** e.g. `esp32`, optional **Release Notes**, choose your `.bin` file, click **Upload .bin**), select the uploaded package, and click **Flash**. The ESP32 downloads the update over Wi-Fi, flashes its own memory, and restarts automatically!
+
+> **LAN Reachability Tip:** Set `PUBLIC_SERVER_URL` in `.env` / `docker-compose.yml` to your host PC's LAN IP (e.g., `http://192.168.1.50:8080`) or browse the dashboard via `http://<YOUR_LAN_IP>:3000` so the ESP32 receives a reachable download URL rather than `localhost`.
 
 ### Fail-Safe "Two-Room" Partitioning
 The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
@@ -276,12 +279,12 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 ### 11. Real-Time Device Offline & Stale Timeout Detection
 - **MQTT Last Will and Testament (LWT):** Mosquitto automatically dispatches `"offline"` to `devices/{id}/status` upon unexpected edge node disconnections, immediately updating the database and broadcasting via SSE.
 - **60-Second Silence Heartbeat Worker:** Go backend continuously monitors telemetry transmission timestamps, automatically transitioning silent nodes to `"offline"` state.
-- **Dynamic SSE Status Badges:** The React dashboard listens to `device_status` events and shifts device badges between active green and offline gray in real-time without page reload.
+- **Dynamic SSE Status Badges & Offline Archive Guard:** The React dashboard listens to `device_status` events, clears live snapshots when a node goes `offline`, hides previously stored telemetry behind an explicit **View Stored History** toggle while disconnected, and renders `—` / `Offline` on device selector and inventory cards.
 
 ### 12. Enterprise Security, Tenant Scoping & BOLA Immunity
-- **Broken Object Level Authorization (BOLA) Prevention:** Strict caller ownership checks (`h.userOwnsTenant`) protect all device actuation commands (`POST /commands`), OTA updates (`POST /ota`), token regeneration (`POST /token`), device deletions (`DELETE /devices/{id}`), and telemetry exports. Cross-tenant access attempts return `403 Forbidden`.
-- **Tenant-Scoped SSE Streaming Broker:** Real-time Server-Sent Events broker (`/api/v1/telemetry/stream`) enforces workspace isolation via `BroadcastTenant()`. Non-admin subscribers receive events exclusively for their authorized workspace, eliminating cross-tenant leakage.
-- **Cascaded Device Deletions:** Deleting a device purges all corresponding entries from `devices`, `latest_telemetry`, `telemetry`, and `device_commands` to prevent dangling orphaned state.
+- **Broken Object Level Authorization (BOLA) Prevention:** Strict caller ownership checks (`h.userOwnsTenant`) protect all device actuation commands (`POST /commands`), OTA updates (`POST /ota`), token regeneration (`POST /token`), device deletions (`DELETE /devices/{id}`), and telemetry exports. All dashboard telemetry, export, and device-delete requests pass explicit `?tenant_id=` scoping so even admin impersonation views stay strictly isolated to the inspected workspace.
+- **Tenant-Scoped SSE Streaming Broker:** Real-time Server-Sent Events broker (`/api/v1/telemetry/stream`) enforces workspace isolation via `BroadcastTenant()`. Subscribers with `?tenant_id=` (including admin impersonation sessions) receive events exclusively for that workspace, and in-memory fallbacks never leak `Default Organization` data across tenants.
+- **Cascaded Device & Cache Deletions:** Deleting a device purges all corresponding entries from `devices`, `latest_telemetry`, `telemetry`, `device_commands`, and Redis L1 cache (`DeleteLatestTelemetry`), preventing dangling or stale readings on re-registered IDs.
 - **JWT Authorization Precedence:** Go backend strictly prioritizes user JWT session claims (`Authorization: Bearer <jwt>` and `?token=<jwt>`) over static admin API keys, preventing privilege escalation.
 - **Client-Side Secret Elimination:** Removed static admin fallback secrets from frontend bundles; all web UI interactions are authenticated via signed JWT tokens.
 - **Workspace Deletion Guards:** System workspaces (such as `default-org` or UUID `a0000000-0000-0000-0000-000000000001`) and workspaces owned by other users cannot be deleted by regular users.
@@ -353,8 +356,10 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 | `GET` | `/api/v1/devices/{id}/commands` | Protected (Scoped) | Query recent downlink command audit trail |
 | `POST` | `/api/v1/devices/{id}/command_ack` | Device Token (`X-Device-Token`) | Authenticated downlink command acknowledgment receipt |
 | `POST` | `/api/v1/devices/{id}/token` | Protected | Generate / rotate device authentication token |
-| `POST` | `/api/v1/ota/firmware` | Protected | Upload `.bin` firmware binary for OTA distribution |
-| `GET` | `/api/v1/ota/firmware/{file}` | Protected / Device Token | Serve compiled firmware binary to authenticated edge ESP32 |
+| `POST` | `/api/v1/ota/firmware` | Protected | Upload `.bin` firmware binary (<= 10 MB) for OTA distribution |
+| `GET` | `/api/v1/ota/firmware` | Protected | List uploaded OTA firmware packages and SHA-256 checksums |
+| `DELETE` | `/api/v1/ota/firmware/{id}` | Protected | Delete an uploaded OTA firmware package |
+| `GET` | `/api/v1/ota/firmware/{filename}` | Protected / Device Token | Serve compiled firmware binary to authenticated edge ESP32 |
 | `POST` | `/api/v1/devices/{id}/ota` | Protected | Trigger wireless Over-The-Air flashing sequence |
 | `GET` | `/api/v1/notifications/channels` | Protected | List alert notification webhook channels |
 | `POST` | `/api/v1/notifications/channels` | Protected | Register Slack, Discord, or generic webhook channel |
@@ -398,14 +403,19 @@ npm run dev
    - **DHT22 DATA** → GPIO 4
    - **Relay IN** → GPIO 26
    - **Status LED** → GPIO 2
-2. Edit Wi-Fi credentials and your computer's LAN IP in `firmware/esp32-dht22/include/config.h`.
-3. Flash using PlatformIO:
+2. Edit Wi-Fi credentials and your computer's LAN IP in `firmware/esp32-dht22/include/config.h` (or use the `IoT-Setup-XXXX` SoftAP captive portal at `http://192.168.4.1` on first boot).
+3. **Option A — PlatformIO (Recommended):**
    ```bash
    cd firmware/esp32-dht22
    pio run --target upload
    pio device monitor -b 115200
    ```
-*(Arduino IDE users can open `firmware/arduino-ide/esp32_dht22/esp32_dht22.ino`)*.
+   For OTA updates, run `pio run` and upload `.pio/build/esp32dev/firmware.bin` via **Live Dashboard → Device Control Panel → Flash OTA**.
+4. **Option B — Arduino IDE (Including `.bin` Export for OTA):**
+   1. Install the **esp32** board package (Espressif) and libraries: `ArduinoJson` (**v7+**), `PubSubClient`, `DHT sensor library`, and `Adafruit Unified Sensor`.
+   2. Copy `firmware/esp32-dht22/src/main.cpp` as `esp32_dht22.ino` alongside `config.h` in an `esp32_dht22/` sketch folder.
+   3. Under **Tools → Partition Scheme**, choose an OTA-capable scheme (e.g., **Default 4MB with spiffs** — do *not* choose `Huge APP (No OTA)`).
+   4. Flash once via USB (**Sketch → Upload**). For future wireless updates, bump `FIRMWARE_VERSION` in `config.h`, run **Sketch → Export Compiled Binary**, and upload the generated `<sketch>.ino.bin` (not `.bootloader.bin` or `.merged.bin`) in **Flash OTA**.
 
 ---
 
@@ -477,7 +487,6 @@ iot-platform/
 │
 ├── firmware/                      # Edge Microcontroller Firmware
 │   ├── esp32-dht22/               # PlatformIO C++ firmware project
-│   ├── arduino-ide/               # Arduino IDE sketch + captive portal (esp32_dht22.ino)
 │   └── tools/
 │       └── simulate_nodes.go      # Multi-node simulated sensor & claim-token CLI
 │

@@ -30,7 +30,6 @@ import {
   fetchLatestTelemetry, 
   fetchTelemetryHistory, 
   deleteDevice, 
-  resetAllDevices, 
   fetchRules, 
   createRule, 
   deleteRule, 
@@ -41,7 +40,7 @@ import {
   fetchTelemetryStats,
   triggerTelemetryPrune
 } from '../api';
-import { Sparkles, AlertCircle, Menu, Plus, Trash2, ArrowLeft, LayoutGrid, Gauge } from 'lucide-react';
+import { Sparkles, AlertCircle, Menu, Plus, Trash2, ArrowLeft, LayoutGrid, Gauge, WifiOff, History } from 'lucide-react';
 
 export default function UserDashboard({ currentUser, onLogout, adminUser, onBackToAdmin }) {
   // Navigation tabs: 'tenants' (Workspaces) | 'dashboard' (Live Dashboard) | 'devices' (Clients) | 'channels' (Groups)
@@ -80,6 +79,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
   const [channels, setChannels] = useState([]);
   const [devices, setDevices] = useState([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const [compareDeviceId, setCompareDeviceId] = useState('');
   const [viewMode, setViewMode] = useState('single');
 
   // Modals state
@@ -117,6 +117,8 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
   const [isPruning, setIsPruning] = useState(false);
   const [fcmPushAlert, setFcmPushAlert] = useState(null);
   const [freshDeviceTokens, setFreshDeviceTokens] = useState({});
+  const [latestCommandEvent, setLatestCommandEvent] = useState(null);
+  const [showOfflineHistory, setShowOfflineHistory] = useState(false);
 
   const handlePruneTelemetry = async () => {
     setIsPruning(true);
@@ -134,14 +136,36 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
   const selectedDeviceRef = useRef(selectedDeviceId);
   selectedDeviceRef.current = selectedDeviceId;
 
-  const secondDeviceId = devices.find((d) => d.device_id !== selectedDeviceId)?.device_id || '';
+  const fallbackSecondId = devices.find((d) => d.device_id !== selectedDeviceId)?.device_id || '';
+  const secondDeviceId =
+    compareDeviceId && compareDeviceId !== selectedDeviceId && devices.some((d) => d.device_id === compareDeviceId)
+      ? compareDeviceId
+      : fallbackSecondId;
   const secondDeviceRef = useRef(secondDeviceId);
   secondDeviceRef.current = secondDeviceId;
 
+  // Clear cached telemetry whenever switching user, active workspace, or selected device
+  useEffect(() => {
+    setShowOfflineHistory(false);
+  }, [currentUser?.id, activeTenant?.id, selectedDeviceId]);
+
+  useEffect(() => {
+    setLatestDataMap({});
+    setHistoryData([]);
+    setSecondDeviceHistory([]);
+    setPrevTemp(null);
+    setPrevHum(null);
+  }, [currentUser?.id, activeTenant?.id]);
+
   // Real-Time Server-Sent Events (SSE) Stream Subscriber
   useEffect(() => {
+    if (!activeTenant?.id) {
+      setIsSSEConnected(false);
+      return undefined;
+    }
+
     const token = sessionStorage.getItem('iot_jwt_token') || localStorage.getItem('iot_jwt_token');
-    const tenantParam = activeTenant?.id ? `&tenant_id=${encodeURIComponent(activeTenant.id)}` : '';
+    const tenantParam = `&tenant_id=${encodeURIComponent(activeTenant.id)}`;
     const sseUrl = `${import.meta.env.VITE_API_URL || ''}/api/v1/telemetry/stream?${token ? `token=${encodeURIComponent(token)}` : ''}${tenantParam}`;
     let eventSource = null;
 
@@ -156,7 +180,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
         try {
           const lt = JSON.parse(e.data);
           if (!lt || !lt.device_id) return;
-          if (activeTenant?.id && lt.tenant_id && lt.tenant_id !== activeTenant.id) return;
+          if (!lt.tenant_id || lt.tenant_id !== activeTenant.id) return;
 
           setLatestDataMap((prev) => {
             const oldReading = prev[lt.device_id]?.payload;
@@ -194,6 +218,18 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
             });
           }
 
+          setDevices((prev) =>
+            prev.map((d) =>
+              d.device_id === lt.device_id
+                ? {
+                    ...d,
+                    status: 'online',
+                    ...(lt.payload?.firmware_version ? { firmware_version: lt.payload.firmware_version } : {}),
+                  }
+                : d
+            )
+          );
+
           setLastPolledAt(new Date());
         } catch (err) {
           console.warn('[SSE] Error processing telemetry event:', err);
@@ -230,6 +266,19 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
                 : d
             )
           );
+          if (statusEvent.status !== 'online') {
+            setLatestDataMap((prev) => {
+              if (!prev[statusEvent.device_id]) return prev;
+              const next = { ...prev };
+              delete next[statusEvent.device_id];
+              return next;
+            });
+            if (statusEvent.device_id === selectedDeviceRef.current && !showOfflineHistory) {
+              setHistoryData([]);
+              setPrevTemp(null);
+              setPrevHum(null);
+            }
+          }
         } catch (err) {
           console.warn('[SSE] Error processing device_status event:', err);
         }
@@ -243,6 +292,29 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
           setTimeout(() => setFcmPushAlert(null), 8000);
         } catch (err) {
           console.warn('[SSE] Error processing fcm_push event:', err);
+        }
+      });
+
+      // Real-time Downlink Command Sent & ACK Listeners
+      eventSource.addEventListener('command_sent', (e) => {
+        try {
+          const cmd = JSON.parse(e.data);
+          if (!cmd) return;
+          if (activeTenant?.id && cmd.tenant_id && cmd.tenant_id !== activeTenant.id) return;
+          setLatestCommandEvent({ type: 'command_sent', data: cmd, seq: Date.now() });
+        } catch (err) {
+          console.warn('[SSE] Error processing command_sent event:', err);
+        }
+      });
+
+      eventSource.addEventListener('command_ack', (e) => {
+        try {
+          const ack = JSON.parse(e.data);
+          if (!ack) return;
+          if (activeTenant?.id && ack.tenant_id && ack.tenant_id !== activeTenant.id) return;
+          setLatestCommandEvent({ type: 'command_ack', data: ack, seq: Date.now() });
+        } catch (err) {
+          console.warn('[SSE] Error processing command_ack event:', err);
         }
       });
 
@@ -336,23 +408,32 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
         }
       }
 
-      // 6. Fetch Telemetry for Selected Device & Compare Device
+      // 6. Fetch Telemetry for Selected Device & Compare Device ONLY if device is online (or archive view explicitly requested)
       const devId = selectedDeviceRef.current || (Array.isArray(devList) && devList[0]?.device_id);
-      const compareDev = Array.isArray(devList) ? devList.find((d) => d.device_id !== devId) : null;
-      const compareDevId = compareDev?.device_id || '';
+      const selectedDevObj = Array.isArray(devList) ? devList.find((d) => d.device_id === devId) : null;
+      const devIsOnline = selectedDevObj?.status === 'online';
+      const activeCompareId =
+        secondDeviceRef.current &&
+        secondDeviceRef.current !== devId &&
+        Array.isArray(devList) &&
+        devList.some((d) => d.device_id === secondDeviceRef.current && d.status === 'online')
+          ? secondDeviceRef.current
+          : Array.isArray(devList)
+          ? devList.find((d) => d.device_id !== devId && d.status === 'online')?.device_id || ''
+          : '';
 
-      if (devId) {
+      if (devId && currentTId && (devIsOnline || showOfflineHistory)) {
         const fetchPromises = [
-          fetchLatestTelemetry(devId),
-          fetchTelemetryHistory(devId, limit, 'ASC', resolution),
+          fetchLatestTelemetry(devId, currentTId),
+          fetchTelemetryHistory(devId, limit, 'ASC', resolution, '', '', currentTId),
         ];
-        if (compareDevId) {
-          fetchPromises.push(fetchTelemetryHistory(compareDevId, limit, 'ASC', resolution));
+        if (activeCompareId) {
+          fetchPromises.push(fetchTelemetryHistory(activeCompareId, limit, 'ASC', resolution, '', '', currentTId));
         }
 
         const [latest, hist, hist2] = await Promise.all(fetchPromises);
 
-        if (latest) {
+        if (latest && latest.payload) {
           setLatestDataMap((prev) => {
             const oldReading = prev[devId]?.payload;
             const newReading = latest?.payload;
@@ -362,15 +443,37 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
             }
             return { ...prev, [devId]: latest };
           });
+        } else {
+          setLatestDataMap((prev) => {
+            if (!prev[devId]) return prev;
+            const next = { ...prev };
+            delete next[devId];
+            return next;
+          });
+          setPrevTemp(null);
+          setPrevHum(null);
         }
         if (Array.isArray(hist)) {
           setHistoryData(hist);
         }
         if (Array.isArray(hist2)) {
           setSecondDeviceHistory(hist2);
-        } else if (!compareDevId) {
+        } else if (!activeCompareId) {
           setSecondDeviceHistory([]);
         }
+      } else {
+        setLatestDataMap((prev) => {
+          const onlineIds = new Set((devList || []).filter((d) => d.status === 'online').map((d) => d.device_id));
+          const next = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (onlineIds.has(k)) next[k] = v;
+          }
+          return next;
+        });
+        setHistoryData([]);
+        setSecondDeviceHistory([]);
+        setPrevTemp(null);
+        setPrevHum(null);
       }
 
       setLastPolledAt(new Date());
@@ -379,7 +482,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
     } finally {
       setIsRefreshing(false);
     }
-  }, [activeTenant?.id, limit, resolution]);
+  }, [activeTenant?.id, currentUser?.email, currentUser?.id, currentUser?.role, currentUser?.username, limit, resolution, secondDeviceId, showOfflineHistory]);
 
   // Initial load
   useEffect(() => {
@@ -505,9 +608,19 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
     }
   };
 
+  const handleUpdateDevice = async (deviceId, updateData) => {
+    await updateDevice(deviceId, updateData);
+    setDevices((prev) =>
+      prev.map((d) =>
+        d.device_id === deviceId ? { ...d, ...updateData } : d
+      )
+    );
+    await loadUserData();
+  };
+
   const handleDeleteDevice = async (deviceId) => {
     try {
-      await deleteDevice(deviceId);
+      await deleteDevice(deviceId, activeTenant?.id);
       setDevices((prev) => prev.filter((d) => d.device_id !== deviceId));
       if (selectedDeviceId === deviceId) {
         const remaining = devices.filter((d) => d.device_id !== deviceId);
@@ -521,11 +634,14 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
 
   const handleResetAllDevices = async () => {
     try {
-      await resetAllDevices();
+      await Promise.all(devices.map((d) => deleteDevice(d.device_id, activeTenant?.id)));
       setDevices([]);
       setSelectedDeviceId('');
       setHistoryData([]);
+      setSecondDeviceHistory([]);
       setLatestDataMap({});
+      setPrevTemp(null);
+      setPrevHum(null);
       await loadUserData();
     } catch (err) {
       alert(`Could not clear devices: ${err.message}`);
@@ -581,15 +697,19 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
   };
 
   // Metrics computation
-  const currentLatest = selectedDeviceId ? latestDataMap[selectedDeviceId] : null;
+  const selectedDevice = devices.find((d) => d.device_id === selectedDeviceId);
+  const isSelectedDeviceOnline = selectedDevice?.status === 'online';
+  const shouldShowTelemetry = isSelectedDeviceOnline || showOfflineHistory;
+  const currentLatest = shouldShowTelemetry && selectedDeviceId ? latestDataMap[selectedDeviceId] : null;
   const payload = currentLatest?.payload || {};
   const currentTemp = payload.temperature_c ?? payload.temperature ?? null;
   const currentHum = payload.humidity_pct ?? payload.humidity ?? null;
 
-  const validTemps = historyData
+  const activeHistory = shouldShowTelemetry ? historyData : [];
+  const validTemps = activeHistory
     .map((d) => d?.payload?.temperature_c ?? d?.payload?.temperature)
     .filter((t) => t !== undefined && t !== null && !isNaN(t));
-  const validHums = historyData
+  const validHums = activeHistory
     .map((d) => d?.payload?.humidity_pct ?? d?.payload?.humidity)
     .filter((h) => h !== undefined && h !== null && !isNaN(h));
 
@@ -768,6 +888,11 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
                   setSelectedDeviceId(id);
                   setCountdown(5);
                 }}
+                compareDeviceId={secondDeviceId}
+                onSelectCompareDevice={(id) => {
+                  setCompareDeviceId(id);
+                  setCountdown(5);
+                }}
                 latestDataMap={latestDataMap}
                 viewMode={viewMode}
                 setViewMode={setViewMode}
@@ -779,107 +904,146 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
               {/* Redis L1 In-Memory Cache Engine Status & Controls */}
               <RedisCacheWidget />
 
-              {/* Only show live metric cards and charts if there is a selected device with data */}
+              {/* Only show live metric cards and charts if the selected device is connected (or archive toggled) */}
               {devices.length > 0 ? (
                 <>
-                  {/* Metric Display Mode Switcher (Standard Digital Cards vs. Industrial Speedometer Gauges) */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-1">
-                    <div className="flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                      <span className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
-                        Live Telemetry Monitor
-                      </span>
-                      <span className="text-[11px] text-slate-400 font-mono">
-                        • {selectedDeviceId}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium self-start sm:self-auto">
-                      <button
-                        onClick={() => handleSetMetricViewMode('cards')}
-                        className={`px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5 transition cursor-pointer ${
-                          metricViewMode === 'cards'
-                            ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                            : 'text-slate-500 hover:text-slate-900 dark:text-slate-400'
-                        }`}
-                        title="Display metrics as standard digital number cards"
-                      >
-                        <LayoutGrid className="w-3.5 h-3.5" />
-                        <span>Digital Cards</span>
-                      </button>
-                      <button
-                        onClick={() => handleSetMetricViewMode('gauges')}
-                        className={`px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5 transition cursor-pointer ${
-                          metricViewMode === 'gauges'
-                            ? 'bg-white dark:bg-slate-900 text-orange-600 dark:text-orange-400 shadow-xs'
-                            : 'text-slate-500 hover:text-slate-900 dark:text-slate-400'
-                        }`}
-                        title="Display metrics as industrial radial speedometer gauges"
-                      >
-                        <Gauge className="w-3.5 h-3.5" />
-                        <span>Radial Gauges</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Render Cards or Gauges based on selected mode */}
-                  {metricViewMode === 'cards' ? (
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-5">
-                      <TemperatureCard
-                        valueC={currentTemp}
-                        tempUnit={tempUnit}
-                        minVal={minTemp}
-                        maxVal={maxTemp}
-                        prevVal={prevTemp}
-                        deviceId={selectedDeviceId}
-                      />
-
-                      <HumidityCard
-                        valuePct={currentHum}
-                        minVal={minHum}
-                        maxVal={maxHum}
-                        prevVal={prevHum}
-                        deviceId={selectedDeviceId}
-                      />
-
-                      <SignalHealthCard
-                        payload={payload}
-                        deviceId={selectedDeviceId}
-                        lastSeenTime={currentLatest?.time}
-                      />
+                  {!isSelectedDeviceOnline && !showOfflineHistory ? (
+                    <div className="rounded-2xl bg-white border border-slate-200 p-6 sm:p-8 text-center space-y-3 shadow-xs">
+                      <div className="w-12 h-12 rounded-2xl bg-slate-100 text-slate-500 border border-slate-200 flex items-center justify-center mx-auto">
+                        <WifiOff className="w-6 h-6" />
+                      </div>
+                      <div className="max-w-md mx-auto space-y-1">
+                        <h3 className="text-sm sm:text-base font-bold text-slate-900">
+                          No Device Connected (Offline)
+                        </h3>
+                        <p className="text-xs text-slate-500 leading-relaxed">
+                          Node <strong className="font-mono text-slate-800">{selectedDeviceId}</strong> is currently offline. Previously stored telemetry is hidden so stale readings are not shown as live data. Live metrics and charts will appear automatically when hardware connects.
+                        </p>
+                      </div>
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowOfflineHistory(true)}
+                          className="px-3.5 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+                        >
+                          <History className="w-3.5 h-3.5 text-slate-500" />
+                          <span>View Stored History</span>
+                        </button>
+                      </div>
                     </div>
                   ) : (
-                    <MetricGauges
-                      currentTemp={currentTemp}
-                      tempUnit={tempUnit}
-                      minTemp={minTemp}
-                      maxTemp={maxTemp}
-                      prevTemp={prevTemp}
-                      currentHum={currentHum}
-                      minHum={minHum}
-                      maxHum={maxHum}
-                      prevHum={prevHum}
-                      payload={payload}
-                      deviceId={selectedDeviceId}
-                    />
+                    <>
+                      {/* Metric Display Mode Switcher (Standard Digital Cards vs. Industrial Speedometer Gauges) */}
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-1">
+                        <div className="flex items-center gap-2">
+                          <span className={`w-2 h-2 rounded-full ${isSelectedDeviceOnline ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
+                          <span className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wider">
+                            {isSelectedDeviceOnline ? 'Live Telemetry Monitor' : 'Stored Archive (Device Offline)'}
+                          </span>
+                          <span className="text-[11px] text-slate-400 font-mono">
+                            • {selectedDeviceId}
+                          </span>
+                          {!isSelectedDeviceOnline && showOfflineHistory && (
+                            <button
+                              type="button"
+                              onClick={() => setShowOfflineHistory(false)}
+                              className="ml-2 px-2 py-0.5 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-200 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                            >
+                              Hide Stored History
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium self-start sm:self-auto">
+                          <button
+                            onClick={() => handleSetMetricViewMode('cards')}
+                            className={`px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                              metricViewMode === 'cards'
+                                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                                : 'text-slate-500 hover:text-slate-900 dark:text-slate-400'
+                            }`}
+                            title="Display metrics as standard digital number cards"
+                          >
+                            <LayoutGrid className="w-3.5 h-3.5" />
+                            <span>Digital Cards</span>
+                          </button>
+                          <button
+                            onClick={() => handleSetMetricViewMode('gauges')}
+                            className={`px-3 py-1.5 rounded-lg font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                              metricViewMode === 'gauges'
+                                ? 'bg-white dark:bg-slate-900 text-orange-600 dark:text-orange-400 shadow-xs'
+                                : 'text-slate-500 hover:text-slate-900 dark:text-slate-400'
+                            }`}
+                            title="Display metrics as industrial radial speedometer gauges"
+                          >
+                            <Gauge className="w-3.5 h-3.5" />
+                            <span>Radial Gauges</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Render Cards or Gauges based on selected mode */}
+                      {metricViewMode === 'cards' ? (
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 sm:gap-5">
+                          <TemperatureCard
+                            valueC={currentTemp}
+                            tempUnit={tempUnit}
+                            minVal={minTemp}
+                            maxVal={maxTemp}
+                            prevVal={prevTemp}
+                            deviceId={selectedDeviceId}
+                          />
+
+                          <HumidityCard
+                            valuePct={currentHum}
+                            minVal={minHum}
+                            maxVal={maxHum}
+                            prevVal={prevHum}
+                            deviceId={selectedDeviceId}
+                          />
+
+                          <SignalHealthCard
+                            payload={payload}
+                            deviceId={selectedDeviceId}
+                            lastSeenTime={currentLatest?.time}
+                            isOnline={isSelectedDeviceOnline}
+                          />
+                        </div>
+                      ) : (
+                        <MetricGauges
+                          currentTemp={currentTemp}
+                          tempUnit={tempUnit}
+                          minTemp={minTemp}
+                          maxTemp={maxTemp}
+                          prevTemp={prevTemp}
+                          currentHum={currentHum}
+                          minHum={minHum}
+                          maxHum={maxHum}
+                          prevHum={prevHum}
+                          payload={payload}
+                          deviceId={selectedDeviceId}
+                        />
+                      )}
+
+                      {/* Historical Line Chart */}
+                      <TelemetryChart
+                        historyData={activeHistory}
+                        deviceId={selectedDeviceId}
+                        tenantId={activeTenant?.id}
+                        tempUnit={tempUnit}
+                        limit={limit}
+                        setLimit={setLimit}
+                        resolution={resolution}
+                        setResolution={setResolution}
+                        isCompareMode={viewMode === 'compare' && Boolean(secondDeviceId)}
+                        secondDeviceHistory={secondDeviceHistory}
+                        secondDeviceId={secondDeviceId}
+                      />
+
+                      {/* Recent Ingestion Table */}
+                      <RecentTable historyData={activeHistory} tempUnit={tempUnit} />
+                    </>
                   )}
-
-                  {/* Historical Line Chart */}
-                  <TelemetryChart
-                    historyData={historyData}
-                    deviceId={selectedDeviceId}
-                    tempUnit={tempUnit}
-                    limit={limit}
-                    setLimit={setLimit}
-                    resolution={resolution}
-                    setResolution={setResolution}
-                    isCompareMode={viewMode === 'compare' && Boolean(secondDeviceId)}
-                    secondDeviceHistory={secondDeviceHistory}
-                    secondDeviceId={secondDeviceId}
-                  />
-
-                  {/* Recent Ingestion Table */}
-                  <RecentTable historyData={historyData} tempUnit={tempUnit} />
 
                   {/* Two-Way Downlink Device Control & Actuation */}
                   <DeviceControlPanel
@@ -887,8 +1051,17 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
                     tenantId={activeTenant?.id}
                     activeDeviceName={devices.find((d) => d.device_id === selectedDeviceId)?.name}
                     authToken={freshDeviceTokens[selectedDeviceId] || devices.find((d) => d.device_id === selectedDeviceId)?.auth_token}
+                    firmwareVersion={devices.find((d) => d.device_id === selectedDeviceId)?.firmware_version}
+                    latestCommandEvent={latestCommandEvent}
                     onTokenRotated={(devId, newTok) =>
                       setFreshDeviceTokens((prev) => ({ ...prev, [devId]: newTok }))
+                    }
+                    onOtaDispatched={(devId, ver) =>
+                      setDevices((prev) =>
+                        prev.map((d) =>
+                          d.device_id === devId ? { ...d, firmware_version: `${ver} (flashing...)` } : d
+                        )
+                      )
                     }
                   />
                 </>
@@ -939,6 +1112,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
               onOpenAddDevice={() => handleOpenAddDevice('', 'new')}
               onSelectDevice={(id) => setSelectedDeviceId(id)}
               onNavigateToDashboard={() => setActiveTab('dashboard')}
+              onUpdateDevice={handleUpdateDevice}
               onDeleteDevice={handleDeleteDevice}
               onResetAllDevices={handleResetAllDevices}
               isAdmin={false}
@@ -1009,6 +1183,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
         onCreateRule={handleCreateRule}
         onDeleteRule={handleDeleteRule}
         activeTenantId={activeTenant?.id}
+        devices={devices}
         isAdmin={false}
       />
 

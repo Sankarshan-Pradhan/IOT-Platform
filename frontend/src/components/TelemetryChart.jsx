@@ -37,6 +37,7 @@ ChartJS.register(
 export default function TelemetryChart({
   historyData,
   deviceId,
+  tenantId = '',
   tempUnit,
   limit,
   setLimit,
@@ -64,7 +65,7 @@ export default function TelemetryChart({
     if (!deviceId) return;
     setIsExporting(true);
     try {
-      await exportTelemetry(deviceId, format);
+      await exportTelemetry(deviceId, format, tenantId);
     } catch (e) {
       alert(`Export failed: ${e.message}`);
     } finally {

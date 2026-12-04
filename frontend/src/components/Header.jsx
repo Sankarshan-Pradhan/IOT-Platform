@@ -26,7 +26,6 @@ export default function Header({
   openAlarmsCount = 0,
   onOpenGuardrailsModal,
   currentUser,
-  onOpenLoginModal,
   onLogout,
   isSSEConnected = false,
   telemetryStats = null,

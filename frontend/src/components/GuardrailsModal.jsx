@@ -37,6 +37,7 @@ export default function GuardrailsModal({
   onCreateRule,
   onDeleteRule,
   activeTenantId,
+  devices = [],
   isAdmin = false,
 }) {
   const [activeTab, setActiveTab] = useState('alarms'); // 'alarms', 'rules', or 'channels'
@@ -45,6 +46,8 @@ export default function GuardrailsModal({
   // New Rule form state
   const [isAddingRule, setIsAddingRule] = useState(false);
   const [newRuleName, setNewRuleName] = useState('');
+  const [newRuleDescription, setNewRuleDescription] = useState('');
+  const [newRuleDeviceId, setNewRuleDeviceId] = useState('');
   const [newRuleField, setNewRuleField] = useState('temperature_c');
   const [newRuleOp, setNewRuleOp] = useState('>');
   const [newRuleThreshold, setNewRuleThreshold] = useState('35.0');
@@ -126,6 +129,8 @@ export default function GuardrailsModal({
       await onCreateRule({
         tenant_id: activeTenantId || 'a0000000-0000-0000-0000-000000000001',
         name: newRuleName.trim(),
+        description: newRuleDescription.trim(),
+        device_id: newRuleDeviceId,
         field: newRuleField,
         operator: newRuleOp,
         threshold: parseFloat(newRuleThreshold),
@@ -135,7 +140,10 @@ export default function GuardrailsModal({
     }
 
     setNewRuleName('');
+    setNewRuleDescription('');
+    setNewRuleDeviceId('');
     setNewRuleThreshold('35.0');
+    setNewRuleSeverity('CRITICAL');
     setIsAddingRule(false);
   };
 
@@ -233,7 +241,7 @@ export default function GuardrailsModal({
 
           {activeTab === 'alarms' && (
             <div className="flex items-center gap-1 pb-2">
-              {['ALL', 'OPEN', 'RESOLVED'].map((st) => (
+              {['ALL', 'OPEN', 'ACKNOWLEDGED', 'RESOLVED'].map((st) => (
                 <button
                   key={st}
                   onClick={() => setStatusFilter(st)}
@@ -420,6 +428,8 @@ export default function GuardrailsModal({
                       <option value=">=">Greater than or equal (&gt;=)</option>
                       <option value="<">Less than (&lt;)</option>
                       <option value="<=">Less than or equal (&lt;=)</option>
+                      <option value="==">Equal to (==)</option>
+                      <option value="!=">Not equal (!=)</option>
                     </select>
                   </div>
 
@@ -431,6 +441,46 @@ export default function GuardrailsModal({
                       required
                       value={newRuleThreshold}
                       onChange={(e) => setNewRuleThreshold(e.target.value)}
+                      className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-lg p-2 text-slate-900 dark:text-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Target Device</label>
+                    <select
+                      value={newRuleDeviceId}
+                      onChange={(e) => setNewRuleDeviceId(e.target.value)}
+                      className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-lg p-2 text-slate-900 dark:text-white"
+                    >
+                      <option value="">All Workspace Devices</option>
+                      {devices.map((d) => (
+                        <option key={d.device_id} value={d.device_id}>
+                          {d.name ? `${d.name} (${d.device_id})` : d.device_id}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Severity Level</label>
+                    <select
+                      value={newRuleSeverity}
+                      onChange={(e) => setNewRuleSeverity(e.target.value)}
+                      className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-lg p-2 text-slate-900 dark:text-white"
+                    >
+                      <option value="CRITICAL">CRITICAL (Dispatches Alerts &amp; FCM)</option>
+                      <option value="WARNING">WARNING</option>
+                      <option value="INFO">INFO</option>
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <label className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Description (Optional)</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Triggers when cold-room temperature rises above safe threshold"
+                      value={newRuleDescription}
+                      onChange={(e) => setNewRuleDescription(e.target.value)}
                       className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-lg p-2 text-slate-900 dark:text-white"
                     />
                   </div>
@@ -463,10 +513,19 @@ export default function GuardrailsModal({
                   className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 flex items-center justify-between text-xs shadow-sm"
                 >
                   <div className="space-y-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-bold text-slate-900 dark:text-white">{r.name}</span>
-                      <span className="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20">
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${
+                        r.severity === 'WARNING'
+                          ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20'
+                          : r.severity === 'INFO'
+                          ? 'bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 border-cyan-500/20'
+                          : 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/20'
+                      }`}>
                         {r.severity || 'CRITICAL'}
+                      </span>
+                      <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                        {r.device_id ? `Device: ${r.device_id}` : 'All Devices'}
                       </span>
                     </div>
 

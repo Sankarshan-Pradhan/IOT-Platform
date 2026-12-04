@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Cpu, Plus, Wifi, Copy, Check, ShieldCheck, ArrowRight, Key, Trash2, Radio } from 'lucide-react';
+import { Cpu, Plus, Wifi, Copy, Check, ShieldCheck, ArrowRight, Key, Trash2, Radio, Pencil, X } from 'lucide-react';
 
 export default function DevicesView({
   devices,
@@ -8,11 +8,39 @@ export default function DevicesView({
   onOpenAddDevice,
   onSelectDevice,
   onNavigateToDashboard,
+  onUpdateDevice,
   onDeleteDevice,
   onResetAllDevices,
   isAdmin = false,
 }) {
   const [copiedId, setCopiedId] = useState(null);
+  const [editingDevice, setEditingDevice] = useState(null);
+  const [editName, setEditName] = useState('');
+  const [editType, setEditType] = useState('');
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
+  const openEditModal = (device) => {
+    setEditingDevice(device);
+    setEditName(device.name || device.device_id);
+    setEditType(device.device_type || 'ESP32 + DHT22');
+  };
+
+  const handleSaveEdit = async (e) => {
+    e.preventDefault();
+    if (!editingDevice || !onUpdateDevice || !editName.trim()) return;
+    setIsSavingEdit(true);
+    try {
+      await onUpdateDevice(editingDevice.device_id, {
+        name: editName.trim(),
+        device_type: editType.trim() || 'ESP32 + DHT22',
+      });
+      setEditingDevice(null);
+    } catch (err) {
+      alert(`Could not update device: ${err.message}`);
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
 
   const handleCopy = (id) => {
     navigator.clipboard.writeText(id);
@@ -98,9 +126,9 @@ export default function DevicesView({
         /* Devices Grid */
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {devices.map((device) => {
-            const latest = latestDataMap[device.device_id];
-            const payload = latest?.payload || {};
             const isOnline = device.status === 'online';
+            const latest = isOnline ? latestDataMap[device.device_id] : null;
+            const payload = latest?.payload || {};
 
             return (
               <div
@@ -143,6 +171,15 @@ export default function DevicesView({
                           <Copy className="w-3.5 h-3.5" />
                         )}
                       </button>
+                      {!isAdmin && onUpdateDevice && (
+                        <button
+                          onClick={() => openEditModal(device)}
+                          className="text-slate-400 hover:text-emerald-600 dark:hover:text-emerald-400 transition p-1 rounded-md hover:bg-emerald-50 dark:hover:bg-emerald-500/10"
+                          title="Edit Device"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       {!isAdmin && (
                         <button
                           onClick={() => {
@@ -211,8 +248,15 @@ export default function DevicesView({
 
                   {/* Hardware specs */}
                   <div className="mt-3 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-                    <span>Type: <strong className="text-slate-800 dark:text-slate-200">{device.device_type || 'ESP32'}</strong></span>
-                    {payload.wifi_rssi && (
+                    <span className="truncate">
+                      Type: <strong className="text-slate-800 dark:text-slate-200">{device.device_type || 'ESP32'}</strong>
+                      {device.firmware_version && (
+                        <span className="ml-1.5 px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 border border-slate-200 text-[10px]">
+                          {device.firmware_version}
+                        </span>
+                      )}
+                    </span>
+                    {isOnline && payload.wifi_rssi && (
                       <span className="text-emerald-600 dark:text-emerald-400 flex items-center gap-1 font-medium">
                         <Wifi className="w-3 h-3" /> {payload.wifi_rssi} dBm
                       </span>
@@ -239,6 +283,71 @@ export default function DevicesView({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Edit Device Modal */}
+      {editingDevice && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <form onSubmit={handleSaveEdit} className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-sm w-full p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-emerald-600" />
+                <h4 className="text-sm font-bold text-slate-900">Edit Device</h4>
+              </div>
+              <button type="button" onClick={() => setEditingDevice(null)} className="p-1 text-slate-400 hover:text-slate-700">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Device ID</label>
+                <input
+                  type="text"
+                  disabled
+                  value={editingDevice.device_id}
+                  className="w-full p-2 rounded-lg border border-slate-200 bg-slate-100 font-mono text-slate-500"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Display Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  className="w-full p-2 rounded-lg border border-slate-300 text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block mb-1">Hardware Type</label>
+                <input
+                  type="text"
+                  value={editType}
+                  onChange={(e) => setEditType(e.target.value)}
+                  className="w-full p-2 rounded-lg border border-slate-300 text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingDevice(null)}
+                className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isSavingEdit}
+                className="px-4 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold disabled:opacity-50"
+              >
+                {isSavingEdit ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

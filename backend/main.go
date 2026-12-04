@@ -355,6 +355,7 @@ func main() {
 	mux.HandleFunc("POST /api/v1/devices/{id}/ota", api.AuthMiddleware(api.TriggerDeviceOTA))
 	mux.HandleFunc("POST /api/v1/ota/firmware", api.AuthMiddleware(api.UploadFirmware))
 	mux.HandleFunc("GET /api/v1/ota/firmware", api.AuthMiddleware(api.ListFirmwares))
+	mux.HandleFunc("DELETE /api/v1/ota/firmware/{id}", api.AuthMiddleware(api.DeleteFirmware))
 	mux.HandleFunc("GET /api/v1/ota/firmware/{filename}", api.GetFirmwareBinary)
 
 	// User Authentication & Management (JWT)

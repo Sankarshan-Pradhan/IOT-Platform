@@ -2193,6 +2193,91 @@ func TestDeleteTenantSlugCleanupAndChannelDeviceCountIsolation(t *testing.T) {
 	}
 }
 
+func TestDeleteFirmwareAndTelemetryVersionSync(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+	devID := "node-fw-sync"
+	tenantID := "a0000000-0000-0000-0000-000000000001"
+	provisionTestDevice(t, api, tenantID, devID)
+
+	// 1. Seed a firmware package and test DeleteFirmware
+	api.mu.Lock()
+	api.memFirmwares["fw-v2-test"] = models.Firmware{
+		ID:       "fw-v2-test",
+		Version:  "v2.0.0",
+		Filename: "nonexistent_test_fw.bin",
+	}
+	api.mu.Unlock()
+
+	delReq := httptest.NewRequest("DELETE", "/api/v1/ota/firmware/fw-v2-test", nil)
+	delReq.SetPathValue("id", "fw-v2-test")
+	delReq.Header.Set("X-API-Key", api.AdminAPIKey)
+	delRec := httptest.NewRecorder()
+	api.DeleteFirmware(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting firmware, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+
+	delMissing := httptest.NewRequest("DELETE", "/api/v1/ota/firmware/fw-v2-test", nil)
+	delMissing.SetPathValue("id", "fw-v2-test")
+	delMissing.Header.Set("X-API-Key", api.AdminAPIKey)
+	missRec := httptest.NewRecorder()
+	api.DeleteFirmware(missRec, delMissing)
+	if missRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting missing firmware, got %d", missRec.Code)
+	}
+
+	// 2. Simulate OTA flashing state and verify telemetry payload updates firmware_version
+	otaBody := []byte(`{"version":"v2.0.0"}`)
+	otaReq := httptest.NewRequest("POST", "/api/v1/devices/"+devID+"/ota", bytes.NewBuffer(otaBody))
+	otaReq.SetPathValue("id", devID)
+	otaReq.Header.Set("X-API-Key", api.AdminAPIKey)
+	otaRec := httptest.NewRecorder()
+	api.TriggerDeviceOTA(otaRec, otaReq)
+	if otaRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on TriggerDeviceOTA, got %d", otaRec.Code)
+	}
+
+	_ = api.ProcessTelemetry(tenantID, "", devID, time.Now().UTC(), []byte(`{"temperature_c":24.5,"firmware_version":"v2.0.0"}`))
+
+	api.mu.RLock()
+	updatedDev := api.memDevices[deviceKey(tenantID, devID)]
+	api.mu.RUnlock()
+	if updatedDev.FirmwareVersion != "v2.0.0" {
+		t.Fatalf("expected firmware_version to sync to v2.0.0 after telemetry, got %q", updatedDev.FirmwareVersion)
+	}
+}
+
+func TestSendCommandBroadcastsSSE(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+	pub := &mockPublisher{}
+	api.SetMQTTPublisher(pub)
+	tenantID := "a0000000-0000-0000-0000-000000000001"
+	devID := "node-sse-cmd"
+	provisionTestDevice(t, api, tenantID, devID)
+
+	subCh := api.sseBroker.AddClientWithTenant(tenantID, false)
+	defer api.sseBroker.RemoveClient(subCh)
+
+	cmdBody := []byte(`{"action":"set_relay","payload":{"state":true}}`)
+	req := httptest.NewRequest("POST", "/api/v1/devices/"+devID+"/commands", bytes.NewBuffer(cmdBody))
+	req.SetPathValue("id", devID)
+	req.Header.Set("X-API-Key", api.AdminAPIKey)
+	rec := httptest.NewRecorder()
+	api.SendCommand(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted on SendCommand, got %d", rec.Code)
+	}
+
+	select {
+	case msg := <-subCh:
+		if !strings.Contains(string(msg), "event: command_sent") || !strings.Contains(string(msg), "set_relay") {
+			t.Fatalf("unexpected SSE command_sent event: %s", string(msg))
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for SSE command_sent event")
+	}
+}
+
 
 
 

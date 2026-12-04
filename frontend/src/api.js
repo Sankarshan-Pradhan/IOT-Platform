@@ -264,9 +264,10 @@ export async function fetchDevices(tenantId = '', channelId = '') {
   }
 }
 
-export async function fetchLatestTelemetry(deviceId) {
+export async function fetchLatestTelemetry(deviceId, tenantId = '') {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/telemetry/latest`, {
+    const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+    const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/telemetry/latest${query}`, {
       headers: getAuthHeaders(),
     });
     if (!res.ok) {
@@ -281,9 +282,10 @@ export async function fetchLatestTelemetry(deviceId) {
   }
 }
 
-export async function fetchTelemetryHistory(deviceId, limit = 50, order = 'ASC', resolution = 'raw', startTime = '', endTime = '') {
+export async function fetchTelemetryHistory(deviceId, limit = 50, order = 'ASC', resolution = 'raw', startTime = '', endTime = '', tenantId = '') {
   try {
     let url = `${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/telemetry/history?limit=${limit}&order=${order}&resolution=${encodeURIComponent(resolution)}`;
+    if (tenantId) url += `&tenant_id=${encodeURIComponent(tenantId)}`;
     if (startTime) url += `&start=${encodeURIComponent(startTime)}`;
     if (endTime) url += `&end=${encodeURIComponent(endTime)}`;
     const res = await fetch(url, { headers: getAuthHeaders() });
@@ -300,13 +302,14 @@ export async function fetchTelemetryHistory(deviceId, limit = 50, order = 'ASC',
 // Data Export & Reporting APIs (CSV & JSON)
 // ----------------------------------------------------------------------------
 
-export async function exportTelemetry(deviceId, format = 'csv') {
+export async function exportTelemetry(deviceId, format = 'csv', tenantId = '') {
   try {
     const token = sessionStorage.getItem('iot_jwt_token') || localStorage.getItem('iot_jwt_token');
     const headers = {};
     if (token) headers['Authorization'] = `Bearer ${token}`;
 
-    const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/telemetry/export?format=${format}&limit=5000`, {
+    const tenantQuery = tenantId ? `&tenant_id=${encodeURIComponent(tenantId)}` : '';
+    const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/telemetry/export?format=${format}&limit=5000${tenantQuery}`, {
       headers,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -402,9 +405,10 @@ export async function fetchDeviceCommands(deviceId) {
   }
 }
 
-export async function deleteDevice(deviceId) {
+export async function deleteDevice(deviceId, tenantId = '') {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}`, {
+    const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+    const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}${query}`, {
       method: 'DELETE',
       headers: getAuthHeaders(),
     });
@@ -667,6 +671,18 @@ export async function fetchFirmwares() {
     console.warn('[API] Could not fetch firmwares:', err);
     return [];
   }
+}
+
+export async function deleteFirmware(firmwareId) {
+  const res = await fetch(`${API_BASE_URL}/api/v1/ota/firmware/${encodeURIComponent(firmwareId)}`, {
+    method: 'DELETE',
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Failed to delete firmware (HTTP ${res.status})`);
+  }
+  return await res.json();
 }
 
 // ----------------------------------------------------------------------------
