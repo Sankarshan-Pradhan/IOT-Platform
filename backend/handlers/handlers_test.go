@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -2275,6 +2278,193 @@ func TestSendCommandBroadcastsSSE(t *testing.T) {
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatalf("timed out waiting for SSE command_sent event")
+	}
+}
+
+func TestOTATenantIsolation(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+	pub := &mockPublisher{}
+	api.SetMQTTPublisher(pub)
+
+	jwtA, tenantA := registerTestOperatorJWT(t, api, "ota_alice")
+	jwtB, tenantB := registerTestOperatorJWT(t, api, "ota_bob")
+
+	tokDevA := provisionTestDevice(t, api, tenantA, "dev-ota-a")
+	tokDevB := provisionTestDevice(t, api, tenantB, "dev-ota-b")
+
+	// Tenant A uploads firmware .bin
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fwPart, err := mw.CreateFormFile("binary", "sensor_update.bin")
+	if err != nil {
+		t.Fatalf("failed creating multipart file: %v", err)
+	}
+	_, _ = fwPart.Write([]byte("ESP32_BINARY_PAYLOAD_V1"))
+	_ = mw.WriteField("tenant_id", tenantA)
+	_ = mw.WriteField("version", "v1.4.2")
+	_ = mw.WriteField("device_type", "esp32")
+	_ = mw.Close()
+
+	upReq := httptest.NewRequest("POST", "/api/v1/ota/firmware", &body)
+	upReq.Header.Set("Authorization", "Bearer "+jwtA)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upRec := httptest.NewRecorder()
+	api.UploadFirmware(upRec, upReq)
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created uploading firmware for Tenant A, got %d: %s", upRec.Code, upRec.Body.String())
+	}
+
+	var upRes struct {
+		Firmware models.Firmware `json:"firmware"`
+	}
+	_ = json.Unmarshal(upRec.Body.Bytes(), &upRes)
+	fw := upRes.Firmware
+	if fw.TenantID != tenantA || fw.ID == "" || fw.Filename == "" {
+		t.Fatalf("expected firmware scoped to tenantA (%s), got %+v", tenantA, fw)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(filepath.Join(firmwareStorageDir, fw.Filename))
+		_ = os.Remove("./data/firmware")
+		_ = os.Remove("./data")
+	})
+
+	// Tenant B cannot upload into Tenant A's workspace
+	var badBody bytes.Buffer
+	bmw := multipart.NewWriter(&badBody)
+	bfw, _ := bmw.CreateFormFile("binary", "hijack.bin")
+	_, _ = bfw.Write([]byte("BAD"))
+	_ = bmw.WriteField("tenant_id", tenantA)
+	_ = bmw.Close()
+	badUpReq := httptest.NewRequest("POST", "/api/v1/ota/firmware", &badBody)
+	badUpReq.Header.Set("Authorization", "Bearer "+jwtB)
+	badUpReq.Header.Set("Content-Type", bmw.FormDataContentType())
+	badUpRec := httptest.NewRecorder()
+	api.UploadFirmware(badUpRec, badUpReq)
+	if badUpRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 uploading firmware into another user's workspace, got %d", badUpRec.Code)
+	}
+
+	// Tenant A sees its firmware; Tenant B sees 0 packages
+	listAReq := httptest.NewRequest("GET", "/api/v1/ota/firmware?tenant_id="+tenantA, nil)
+	listAReq.Header.Set("Authorization", "Bearer "+jwtA)
+	listARec := httptest.NewRecorder()
+	api.ListFirmwares(listARec, listAReq)
+	if listARec.Code != http.StatusOK || !strings.Contains(listARec.Body.String(), fw.ID) {
+		t.Fatalf("expected Tenant A ListFirmwares to include %s, got %d: %s", fw.ID, listARec.Code, listARec.Body.String())
+	}
+
+	listBReq := httptest.NewRequest("GET", "/api/v1/ota/firmware", nil)
+	listBReq.Header.Set("Authorization", "Bearer "+jwtB)
+	listBRec := httptest.NewRecorder()
+	api.ListFirmwares(listBRec, listBReq)
+	if listBRec.Code != http.StatusOK || strings.Contains(listBRec.Body.String(), fw.ID) {
+		t.Fatalf("expected Tenant B ListFirmwares not to expose Tenant A firmware, got %d: %s", listBRec.Code, listBRec.Body.String())
+	}
+
+	// Tenant B operator and Tenant B device cannot download Tenant A's firmware binary
+	dlBReq := httptest.NewRequest("GET", "/api/v1/ota/firmware/"+fw.Filename, nil)
+	dlBReq.SetPathValue("filename", fw.Filename)
+	dlBReq.Header.Set("Authorization", "Bearer "+jwtB)
+	dlBRec := httptest.NewRecorder()
+	api.GetFirmwareBinary(dlBRec, dlBReq)
+	if dlBRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 downloading Tenant A binary with Tenant B JWT, got %d", dlBRec.Code)
+	}
+
+	dlDevBReq := httptest.NewRequest("GET", "/api/v1/ota/firmware/"+fw.Filename+"?device_token="+tokDevB, nil)
+	dlDevBReq.SetPathValue("filename", fw.Filename)
+	dlDevBRec := httptest.NewRecorder()
+	api.GetFirmwareBinary(dlDevBRec, dlDevBReq)
+	if dlDevBRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 downloading Tenant A binary with Tenant B device token, got %d", dlDevBRec.Code)
+	}
+
+	// Tenant A's own device downloads cleanly
+	dlDevAReq := httptest.NewRequest("GET", "/api/v1/ota/firmware/"+fw.Filename+"?device_token="+tokDevA, nil)
+	dlDevAReq.SetPathValue("filename", fw.Filename)
+	dlDevARec := httptest.NewRecorder()
+	api.GetFirmwareBinary(dlDevARec, dlDevAReq)
+	if dlDevARec.Code != http.StatusOK || dlDevARec.Body.String() != "ESP32_BINARY_PAYLOAD_V1" {
+		t.Fatalf("expected 200 with payload for Tenant A device, got %d (%q)", dlDevARec.Code, dlDevARec.Body.String())
+	}
+
+	// Tenant B cannot delete Tenant A's firmware; Tenant A can
+	delBReq := httptest.NewRequest("DELETE", "/api/v1/ota/firmware/"+fw.ID, nil)
+	delBReq.SetPathValue("id", fw.ID)
+	delBReq.Header.Set("Authorization", "Bearer "+jwtB)
+	delBRec := httptest.NewRecorder()
+	api.DeleteFirmware(delBRec, delBReq)
+	if delBRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 deleting another tenant's firmware, got %d", delBRec.Code)
+	}
+
+	delAReq := httptest.NewRequest("DELETE", "/api/v1/ota/firmware/"+fw.ID, nil)
+	delAReq.SetPathValue("id", fw.ID)
+	delAReq.Header.Set("Authorization", "Bearer "+jwtA)
+	delARec := httptest.NewRecorder()
+	api.DeleteFirmware(delARec, delAReq)
+	if delARec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting own firmware, got %d: %s", delARec.Code, delARec.Body.String())
+	}
+}
+
+func TestFCMFrontendBaseURL(t *testing.T) {
+	t.Setenv("FRONTEND_URL", "")
+	t.Setenv("PUBLIC_SERVER_URL", "")
+	if got := getFrontendBaseURL(); got != "http://localhost:3000" {
+		t.Fatalf("expected fallback http://localhost:3000, got %q", got)
+	}
+
+	t.Setenv("PUBLIC_SERVER_URL", "https://api.iot.example.com/")
+	if got := getFrontendBaseURL(); got != "https://api.iot.example.com" {
+		t.Fatalf("expected PUBLIC_SERVER_URL fallback without trailing slash, got %q", got)
+	}
+
+	t.Setenv("FRONTEND_URL", "https://app.iot.example.com/")
+	if got := getFrontendBaseURL(); got != "https://app.iot.example.com" {
+		t.Fatalf("expected FRONTEND_URL override without trailing slash, got %q", got)
+	}
+}
+
+func TestAlarmAcknowledgedNotDuplicated(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+	tenantID := "a0000000-0000-0000-0000-000000000001"
+	devID := "node-ack-dedup"
+	provisionTestDevice(t, api, tenantID, devID)
+
+	// Trigger initial default rule (temperature_c > 32.0)
+	_ = api.ProcessTelemetry(tenantID, "", devID, time.Now().UTC(), []byte(`{"temperature_c": 36.5}`))
+
+	api.mu.Lock()
+	var triggeredID string
+	for k, al := range api.memAlarms {
+		if al.DeviceID == devID {
+			al.Status = "ACKNOWLEDGED"
+			api.memAlarms[k] = al
+			triggeredID = al.ID
+		}
+	}
+	api.mu.Unlock()
+	if triggeredID == "" {
+		t.Fatalf("expected initial alarm to trigger")
+	}
+
+	// Subsequent high reading while ACKNOWLEDGED must not insert a duplicate OPEN alarm
+	_ = api.ProcessTelemetry(tenantID, "", devID, time.Now().UTC(), []byte(`{"temperature_c": 38.0}`))
+
+	api.mu.RLock()
+	count := 0
+	for _, al := range api.memAlarms {
+		if al.DeviceID == devID {
+			count++
+			if al.Status != "ACKNOWLEDGED" {
+				t.Fatalf("expected ACKNOWLEDGED status to remain intact, got %s", al.Status)
+			}
+		}
+	}
+	api.mu.RUnlock()
+	if count != 1 {
+		t.Fatalf("expected 1 alarm record, got %d", count)
 	}
 }
 

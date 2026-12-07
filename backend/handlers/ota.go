@@ -18,12 +18,118 @@ import (
 
 const firmwareStorageDir = "./data/firmware"
 
+func (h *APIHandler) resolveOTATenant(caller *models.JWTClaims, rawTenant string, defaultForAdmin bool) (string, int, string) {
+	if caller == nil {
+		return "", http.StatusUnauthorized, "Unauthorized: authentication required"
+	}
+	tenantID := strings.TrimSpace(rawTenant)
+	if tenantID != "" {
+		tenantID = h.resolveTenantID(tenantID)
+	}
+	if caller.Role != "admin" {
+		if tenantID != "" && !h.userOwnsTenant(caller, tenantID) {
+			return "", http.StatusForbidden, "Forbidden: you do not have permission for this workspace"
+		}
+		if tenantID == "" {
+			if caller.TenantID != "" && h.userOwnsTenant(caller, caller.TenantID) {
+				tenantID = h.resolveTenantID(caller.TenantID)
+			} else if userTenants := h.getUserTenantIDs(caller); len(userTenants) > 0 {
+				tenantID = userTenants[0]
+			}
+		}
+	} else if tenantID == "" && defaultForAdmin {
+		tenantID = "a0000000-0000-0000-0000-000000000001"
+	}
+	return tenantID, http.StatusOK, ""
+}
+
+func (h *APIHandler) findFirmwareByID(id string) (models.Firmware, bool) {
+	if h.isDBReady() {
+		var fw models.Firmware
+		err := h.DB.QueryRow(`
+			SELECT id, COALESCE(tenant_id, ''), version, device_type, filename, size_bytes, checksum_sha, COALESCE(description, ''), created_at
+			FROM firmware_packages WHERE id = $1
+		`, id).Scan(&fw.ID, &fw.TenantID, &fw.Version, &fw.DeviceType, &fw.Filename, &fw.SizeBytes, &fw.ChecksumSHA, &fw.Description, &fw.CreatedAt)
+		if err == nil {
+			return fw, true
+		}
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	fw, ok := h.memFirmwares[id]
+	return fw, ok
+}
+
+func (h *APIHandler) findFirmwareByFilename(safeFilename string) (models.Firmware, bool) {
+	if h.isDBReady() {
+		var fw models.Firmware
+		err := h.DB.QueryRow(`
+			SELECT id, COALESCE(tenant_id, ''), version, device_type, filename, size_bytes, checksum_sha, COALESCE(description, ''), created_at
+			FROM firmware_packages WHERE filename = $1 ORDER BY created_at DESC LIMIT 1
+		`, safeFilename).Scan(&fw.ID, &fw.TenantID, &fw.Version, &fw.DeviceType, &fw.Filename, &fw.SizeBytes, &fw.ChecksumSHA, &fw.Description, &fw.CreatedAt)
+		if err == nil {
+			return fw, true
+		}
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, fw := range h.memFirmwares {
+		if fw.Filename == safeFilename {
+			return fw, true
+		}
+	}
+	return models.Firmware{}, false
+}
+
+func (h *APIHandler) findDeviceByToken(rawToken string) *models.Device {
+	tok := strings.TrimSpace(rawToken)
+	if tok == "" {
+		return nil
+	}
+	tokHash := hashDeviceToken(tok)
+	if h.isDBReady() {
+		var d models.Device
+		err := h.DB.QueryRow(`
+			SELECT device_id, COALESCE(tenant_id::text, ''), COALESCE(name, '')
+			FROM devices WHERE auth_token_hash = $1 LIMIT 1
+		`, tokHash).Scan(&d.DeviceID, &d.TenantID, &d.Name)
+		if err == nil {
+			return &d
+		}
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, d := range h.memDevices {
+		if d.AuthTokenHash != "" && hmac.Equal([]byte(d.AuthTokenHash), []byte(tokHash)) {
+			copyDev := d
+			return &copyDev
+		}
+	}
+	return nil
+}
+
 // UploadFirmware handles POST /api/v1/ota/firmware
 // Receives multi-part file binary upload, records metadata, and stores on disk.
 func (h *APIHandler) UploadFirmware(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
 	// 10 MB maximum upload size for ESP32 flash binaries
 	if err := r.ParseMultipartForm(10 << 20); err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("Failed to parse form: %v", err))
+		return
+	}
+
+	tenantID, code, msg := h.resolveOTATenant(caller, r.FormValue("tenant_id"), true)
+	if code != http.StatusOK {
+		writeError(w, code, msg)
+		return
+	}
+	if tenantID == "" {
+		writeError(w, http.StatusForbidden, "Forbidden: no workspace available for firmware upload")
 		return
 	}
 
@@ -56,7 +162,8 @@ func (h *APIHandler) UploadFirmware(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	safeFilename := fmt.Sprintf("%s_%s_%s", strings.ToLower(deviceType), version, baseUploadName)
+	tenantShort := hashDeviceToken(tenantID)[:8]
+	safeFilename := fmt.Sprintf("%s_%s_%s_%s", tenantShort, strings.ToLower(deviceType), version, baseUploadName)
 	dstPath := filepath.Join(firmwareStorageDir, safeFilename)
 
 	dstFile, err := os.Create(dstPath)
@@ -76,10 +183,15 @@ func (h *APIHandler) UploadFirmware(w http.ResponseWriter, r *http.Request) {
 	}
 
 	checksum := hex.EncodeToString(hasher.Sum(nil))
-	firmwareID := fmt.Sprintf("fw-%s-%x", version, checksum[:8])
+	verSlug := version
+	if len(verSlug) > 36 {
+		verSlug = verSlug[:36]
+	}
+	firmwareID := fmt.Sprintf("fw-%s-%s-%s", tenantShort, verSlug, checksum[:8])
 
 	fw := models.Firmware{
 		ID:          firmwareID,
+		TenantID:    tenantID,
 		Version:     version,
 		DeviceType:  deviceType,
 		Filename:    safeFilename,
@@ -95,10 +207,10 @@ func (h *APIHandler) UploadFirmware(w http.ResponseWriter, r *http.Request) {
 
 	if h.isDBReady() {
 		_, _ = h.DB.Exec(`
-			INSERT INTO firmware_packages (id, version, device_type, filename, size_bytes, checksum_sha, description, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			INSERT INTO firmware_packages (id, tenant_id, version, device_type, filename, size_bytes, checksum_sha, description, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 			ON CONFLICT (id) DO NOTHING;
-		`, fw.ID, fw.Version, fw.DeviceType, fw.Filename, fw.SizeBytes, fw.ChecksumSHA, fw.Description, fw.CreatedAt)
+		`, fw.ID, fw.TenantID, fw.Version, fw.DeviceType, fw.Filename, fw.SizeBytes, fw.ChecksumSHA, fw.Description, fw.CreatedAt)
 	}
 
 	writeJSON(w, http.StatusCreated, map[string]interface{}{
@@ -110,18 +222,39 @@ func (h *APIHandler) UploadFirmware(w http.ResponseWriter, r *http.Request) {
 
 // ListFirmwares handles GET /api/v1/ota/firmware
 func (h *APIHandler) ListFirmwares(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	tenantID, code, msg := h.resolveOTATenant(caller, r.URL.Query().Get("tenant_id"), false)
+	if code != http.StatusOK {
+		writeError(w, code, msg)
+		return
+	}
+	if caller.Role != "admin" && tenantID == "" {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"count":     0,
+			"firmwares": []models.Firmware{},
+		})
+		return
+	}
+
 	if h.isDBReady() {
-		rows, err := h.DB.Query(`
-			SELECT id, version, device_type, filename, size_bytes, checksum_sha, COALESCE(description, ''), created_at
+		query := `
+			SELECT id, COALESCE(tenant_id, ''), version, device_type, filename, size_bytes, checksum_sha, COALESCE(description, ''), created_at
 			FROM firmware_packages
-			ORDER BY created_at DESC;
-		`)
+		`
+		args := make([]interface{}, 0, 1)
+		if tenantID != "" {
+			query += " WHERE tenant_id = $1"
+			args = append(args, tenantID)
+		}
+		query += " ORDER BY created_at DESC;"
+
+		rows, err := h.DB.Query(query, args...)
 		if err == nil {
 			defer rows.Close()
 			list := make([]models.Firmware, 0)
 			for rows.Next() {
 				var fw models.Firmware
-				if err := rows.Scan(&fw.ID, &fw.Version, &fw.DeviceType, &fw.Filename, &fw.SizeBytes, &fw.ChecksumSHA, &fw.Description, &fw.CreatedAt); err == nil {
+				if err := rows.Scan(&fw.ID, &fw.TenantID, &fw.Version, &fw.DeviceType, &fw.Filename, &fw.SizeBytes, &fw.ChecksumSHA, &fw.Description, &fw.CreatedAt); err == nil {
 					list = append(list, fw)
 				}
 			}
@@ -138,6 +271,9 @@ func (h *APIHandler) ListFirmwares(w http.ResponseWriter, r *http.Request) {
 
 	list := make([]models.Firmware, 0, len(h.memFirmwares))
 	for _, f := range h.memFirmwares {
+		if tenantID != "" && f.TenantID != tenantID {
+			continue
+		}
 		list = append(list, f)
 	}
 
@@ -148,40 +284,22 @@ func (h *APIHandler) ListFirmwares(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *APIHandler) hasValidDeviceToken(rawToken string) bool {
-	tok := strings.TrimSpace(rawToken)
-	if tok == "" {
-		return false
-	}
-	tokHash := hashDeviceToken(tok)
-	if h.isDBReady() {
-		var exists bool
-		err := h.DB.QueryRow("SELECT EXISTS(SELECT 1 FROM devices WHERE auth_token_hash = $1)", tokHash).Scan(&exists)
-		if err == nil && exists {
-			return true
-		}
-	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	for _, d := range h.memDevices {
-		if d.AuthTokenHash != "" && hmac.Equal([]byte(d.AuthTokenHash), []byte(tokHash)) {
-			return true
-		}
-	}
-	return false
+	return h.findDeviceByToken(rawToken) != nil
 }
 
 // GetFirmwareBinary handles GET /api/v1/ota/firmware/{filename}
 // Serves raw application/octet-stream binary for authenticated devices or operators.
 func (h *APIHandler) GetFirmwareBinary(w http.ResponseWriter, r *http.Request) {
-	authorized := h.getCaller(r) != nil
-	if !authorized {
+	caller := h.getCaller(r)
+	var authDevice *models.Device
+	if caller == nil {
 		devTok := h.extractDeviceToken(r)
 		if devTok == "" {
 			devTok = strings.TrimSpace(r.URL.Query().Get("token"))
 		}
-		authorized = h.hasValidDeviceToken(devTok)
+		authDevice = h.findDeviceByToken(devTok)
 	}
-	if !authorized {
+	if caller == nil && authDevice == nil {
 		writeError(w, http.StatusUnauthorized, "Unauthorized: valid operator JWT or device auth token required to download firmware")
 		return
 	}
@@ -193,11 +311,26 @@ func (h *APIHandler) GetFirmwareBinary(w http.ResponseWriter, r *http.Request) {
 	}
 
 	safeFilename := filepath.Clean(filepath.Base(filename))
+	if fw, ok := h.findFirmwareByFilename(safeFilename); ok && fw.TenantID != "" {
+		if caller != nil && caller.Role != "admin" && !h.userOwnsTenant(caller, fw.TenantID) {
+			writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to download firmware from another workspace")
+			return
+		}
+		if caller == nil && authDevice != nil && authDevice.TenantID != fw.TenantID {
+			writeError(w, http.StatusForbidden, "Forbidden: device is not authorized for this workspace firmware")
+			return
+		}
+	}
+
 	filePath := filepath.Join(firmwareStorageDir, safeFilename)
 
 	fileInfo, err := os.Stat(filePath)
 	if os.IsNotExist(err) {
 		writeError(w, http.StatusNotFound, "Firmware binary not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to inspect firmware file")
 		return
 	}
 
@@ -230,34 +363,26 @@ func (h *APIHandler) DeleteFirmware(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var filename string
-	found := false
-
-	if h.isDBReady() {
-		err := h.DB.QueryRow("SELECT filename FROM firmware_packages WHERE id = $1", id).Scan(&filename)
-		if err == nil {
-			found = true
-			_, _ = h.DB.Exec("DELETE FROM firmware_packages WHERE id = $1", id)
-		}
-	}
-
-	h.mu.Lock()
-	if fw, ok := h.memFirmwares[id]; ok {
-		if filename == "" {
-			filename = fw.Filename
-		}
-		delete(h.memFirmwares, id)
-		found = true
-	}
-	h.mu.Unlock()
-
+	fw, found := h.findFirmwareByID(id)
 	if !found {
 		writeError(w, http.StatusNotFound, "Firmware package not found")
 		return
 	}
+	if caller.Role != "admin" && (fw.TenantID == "" || !h.userOwnsTenant(caller, fw.TenantID)) {
+		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to delete this firmware package")
+		return
+	}
 
-	if filename != "" {
-		safeFilename := filepath.Clean(filepath.Base(filename))
+	if h.isDBReady() {
+		_, _ = h.DB.Exec("DELETE FROM firmware_packages WHERE id = $1", id)
+	}
+
+	h.mu.Lock()
+	delete(h.memFirmwares, id)
+	h.mu.Unlock()
+
+	if fw.Filename != "" {
+		safeFilename := filepath.Clean(filepath.Base(fw.Filename))
 		_ = os.Remove(filepath.Join(firmwareStorageDir, safeFilename))
 	}
 
@@ -301,19 +426,16 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Version == "" && req.Filename != "" {
-		if h.isDBReady() {
-			_ = h.DB.QueryRow("SELECT version FROM firmware_packages WHERE filename = $1 ORDER BY created_at DESC LIMIT 1", filepath.Base(req.Filename)).Scan(&req.Version)
-		}
-		if req.Version == "" {
-			h.mu.RLock()
-			for _, fw := range h.memFirmwares {
-				if fw.Filename == filepath.Base(req.Filename) {
-					req.Version = fw.Version
-					break
-				}
+	if req.Filename != "" {
+		baseReqFile := filepath.Base(req.Filename)
+		if fw, ok := h.findFirmwareByFilename(baseReqFile); ok {
+			if fw.TenantID != "" && fw.TenantID != dev.TenantID && caller.Role != "admin" {
+				writeError(w, http.StatusForbidden, "Forbidden: cannot deploy firmware owned by another workspace")
+				return
 			}
-			h.mu.RUnlock()
+			if req.Version == "" {
+				req.Version = fw.Version
+			}
 		}
 	}
 	if req.Version == "" {
@@ -348,13 +470,20 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 	if idx := strings.Index(targetFilename, "?"); idx != -1 {
 		targetFilename = targetFilename[:idx]
 	}
-	if h.isDBReady() {
-		_ = h.DB.QueryRow("SELECT COALESCE(checksum_sha, '') FROM firmware_packages WHERE filename = $1 OR version = $2 ORDER BY created_at DESC LIMIT 1", targetFilename, req.Version).Scan(&checksumSHA)
+	if fw, ok := h.findFirmwareByFilename(targetFilename); ok && (fw.TenantID == "" || fw.TenantID == dev.TenantID) {
+		checksumSHA = fw.ChecksumSHA
+	} else if h.isDBReady() {
+		_ = h.DB.QueryRow(`
+			SELECT COALESCE(checksum_sha, '')
+			FROM firmware_packages
+			WHERE (filename = $1 OR version = $2) AND (tenant_id = $3 OR tenant_id IS NULL OR tenant_id = '')
+			ORDER BY (tenant_id = $3) DESC, created_at DESC LIMIT 1
+		`, targetFilename, req.Version, dev.TenantID).Scan(&checksumSHA)
 	}
 	if checksumSHA == "" {
 		h.mu.RLock()
 		for _, fw := range h.memFirmwares {
-			if fw.Filename == targetFilename || fw.Version == req.Version {
+			if (fw.TenantID == "" || fw.TenantID == dev.TenantID) && (fw.Filename == targetFilename || fw.Version == req.Version) {
 				checksumSHA = fw.ChecksumSHA
 				break
 			}

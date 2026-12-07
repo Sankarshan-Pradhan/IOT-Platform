@@ -438,6 +438,7 @@ func (h *APIHandler) ensureSchemaMigrations() {
 
 		CREATE TABLE IF NOT EXISTS firmware_packages (
 			id VARCHAR(64) PRIMARY KEY,
+			tenant_id VARCHAR(64),
 			version VARCHAR(64) NOT NULL,
 			device_type VARCHAR(64) NOT NULL DEFAULT 'ESP32',
 			filename VARCHAR(255) NOT NULL,
@@ -446,7 +447,9 @@ func (h *APIHandler) ensureSchemaMigrations() {
 			description TEXT,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
+		ALTER TABLE firmware_packages ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(64);
 		CREATE INDEX IF NOT EXISTS idx_firmware_version ON firmware_packages(version);
+		CREATE INDEX IF NOT EXISTS idx_firmware_tenant ON firmware_packages(tenant_id);
 
 		CREATE TABLE IF NOT EXISTS fcm_tokens (
 			id VARCHAR(64) PRIMARY KEY,
@@ -3972,6 +3975,49 @@ func extractFloat(data map[string]interface{}, field string) (float64, bool) {
 	return 0, false
 }
 
+func (h *APIHandler) findActiveDBAlarm(tenantID, ruleID, deviceID string) (models.Alarm, bool) {
+	if !h.isDBReady() {
+		return models.Alarm{}, false
+	}
+	var al models.Alarm
+	var resolvedAt sql.NullTime
+	err := h.DB.QueryRow(`
+		SELECT id, tenant_id, rule_id, device_id, rule_name, severity, status, trigger_value, threshold, message, triggered_at, resolved_at
+		FROM alarms
+		WHERE tenant_id = $1 AND rule_id = $2 AND device_id = $3 AND status IN ('OPEN', 'ACKNOWLEDGED')
+		ORDER BY triggered_at DESC
+		LIMIT 1
+	`, tenantID, ruleID, deviceID).Scan(
+		&al.ID, &al.TenantID, &al.RuleID, &al.DeviceID, &al.RuleName,
+		&al.Severity, &al.Status, &al.TriggerValue, &al.Threshold, &al.Message,
+		&al.TriggeredAt, &resolvedAt,
+	)
+	if err != nil {
+		return models.Alarm{}, false
+	}
+	if resolvedAt.Valid {
+		t := resolvedAt.Time
+		al.ResolvedAt = &t
+	}
+	return al, true
+}
+
+func (h *APIHandler) hydrateAlarmFromDB(alarmKey, tenantID, ruleID, deviceID string) {
+	h.mu.RLock()
+	_, exists := h.memAlarms[alarmKey]
+	h.mu.RUnlock()
+	if exists || !h.isDBReady() {
+		return
+	}
+	if dbAlarm, found := h.findActiveDBAlarm(tenantID, ruleID, deviceID); found {
+		h.mu.Lock()
+		if _, ok := h.memAlarms[alarmKey]; !ok {
+			h.memAlarms[alarmKey] = dbAlarm
+		}
+		h.mu.Unlock()
+	}
+}
+
 // evaluateRules evaluates incoming telemetry against dynamic JSON-defined guardrails.
 func (h *APIHandler) evaluateRules(tenantID, deviceID string, payloadData []byte) {
 	var rawMap map[string]interface{}
@@ -4043,7 +4089,8 @@ func (h *APIHandler) evaluateRules(tenantID, deviceID string, payloadData []byte
 		}
 
 		triggered := evaluateCondition(val, rule.Operator, rule.Threshold)
-		alarmKey := fmt.Sprintf("%s:%s", rule.ID, deviceID)
+		alarmKey := fmt.Sprintf("%s:%s:%s", tenantID, rule.ID, deviceID)
+		h.hydrateAlarmFromDB(alarmKey, tenantID, rule.ID, deviceID)
 
 		if triggered {
 			h.mu.Lock()
@@ -4106,8 +4153,8 @@ func (h *APIHandler) evaluateRules(tenantID, deviceID string, payloadData []byte
 					_, _ = h.DB.Exec(`
 						UPDATE alarms
 						SET status = 'RESOLVED', resolved_at = $1
-						WHERE rule_id = $2 AND device_id = $3 AND status = 'OPEN'
-					`, now, rule.ID, deviceID)
+						WHERE tenant_id = $2 AND rule_id = $3 AND device_id = $4 AND status = 'OPEN'
+					`, now, tenantID, rule.ID, deviceID)
 				}
 			} else {
 				h.mu.Unlock()

@@ -77,6 +77,7 @@ type ClaimDeviceRequest struct {
 // Firmware represents an OTA firmware binary package for remote flashing
 type Firmware struct {
 	ID          string    `json:"id"`
+	TenantID    string    `json:"tenant_id,omitempty"`
 	Version     string    `json:"version"`
 	DeviceType  string    `json:"device_type"`
 	Filename    string    `json:"filename"`

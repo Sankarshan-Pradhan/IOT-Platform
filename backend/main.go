@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -40,6 +41,11 @@ type Config struct {
 	MQTTUsername          string
 	MQTTPassword          string
 	MQTTDynSecEnabled     bool
+	MQTTTLSCAFile         string
+	MQTTTLSCertFile       string
+	MQTTTLSKeyFile        string
+	MQTTTLSServerName     string
+	MQTTTLSInsecure       bool
 	ServerPort            string
 	AdminAPIKey           string
 	AdminPassword         string
@@ -67,7 +73,12 @@ func loadConfig() Config {
 
 	mqttPort := getEnv("MQTT_PORT", "1883")
 	mqttHost := getEnv("MQTT_HOST", "localhost")
-	defaultBrokerURL := fmt.Sprintf("tcp://%s:%s", mqttHost, mqttPort)
+	mqttTLSCAFile := getEnv("MQTT_TLS_CA_FILE", "")
+	mqttTLSScheme := "tcp"
+	if mqttPort == "8883" || mqttTLSCAFile != "" {
+		mqttTLSScheme = "ssl"
+	}
+	defaultBrokerURL := fmt.Sprintf("%s://%s:%s", mqttTLSScheme, mqttHost, mqttPort)
 
 	maxTelemetryStr := getEnv("MAX_TELEMETRY_RECORDS", "10000")
 	maxTelemetry, err := strconv.Atoi(maxTelemetryStr)
@@ -98,6 +109,11 @@ func loadConfig() Config {
 		MQTTUsername:         getEnv("MQTT_USERNAME", "admin"),
 		MQTTPassword:         getEnv("MQTT_PASSWORD", "iot_mqtt_admin_2026"),
 		MQTTDynSecEnabled:    !strings.EqualFold(getEnv("MQTT_DYNSEC_ENABLED", "true"), "false"),
+		MQTTTLSCAFile:        mqttTLSCAFile,
+		MQTTTLSCertFile:      getEnv("MQTT_TLS_CERT_FILE", ""),
+		MQTTTLSKeyFile:       getEnv("MQTT_TLS_KEY_FILE", ""),
+		MQTTTLSServerName:    getEnv("MQTT_TLS_SERVER_NAME", ""),
+		MQTTTLSInsecure:      strings.EqualFold(getEnv("MQTT_TLS_INSECURE", "false"), "true"),
 		ServerPort:           getEnv("PORT", "8080"),
 		AdminAPIKey:          getEnv("ADMIN_API_KEY", "iot_admin_secret_key_2026"),
 		AdminPassword:        getEnv("ADMIN_PASSWORD", "admin123"),
@@ -131,6 +147,35 @@ func ValidateProductionSecurity(appEnv, jwtSecret, adminAPIKey, adminPassword, m
 			return fmt.Errorf("refusing startup in APP_ENV=production due to %s", msg)
 		}
 		log.Printf("[SECURITY WARNING] %s (override via environment before deploying to production)", msg)
+	}
+	return nil
+}
+
+// ValidateProductionHosting enforces non-wildcard CORS and Redis authentication in APP_ENV=production.
+func ValidateProductionHosting(appEnv, corsAllowedOrigins, redisHost, redisPassword string) error {
+	if !strings.EqualFold(strings.TrimSpace(appEnv), "production") {
+		return nil
+	}
+
+	var issues []string
+	trimmedCORS := strings.TrimSpace(corsAllowedOrigins)
+	if trimmedCORS == "" || trimmedCORS == "*" {
+		issues = append(issues, "CORS_ALLOWED_ORIGINS (must be explicit origin(s), not '*')")
+	} else {
+		for _, o := range strings.Split(trimmedCORS, ",") {
+			if strings.TrimSpace(o) == "*" {
+				issues = append(issues, "CORS_ALLOWED_ORIGINS (must not contain wildcard '*')")
+				break
+			}
+		}
+	}
+
+	if strings.TrimSpace(redisHost) != "" && len(strings.TrimSpace(redisPassword)) < 12 {
+		issues = append(issues, "REDIS_PASSWORD (must be set with at least 12 characters)")
+	}
+
+	if len(issues) > 0 {
+		return fmt.Errorf("refusing startup in APP_ENV=production due to insecure hosting configuration: %s", strings.Join(issues, ", "))
 	}
 	return nil
 }
@@ -199,6 +244,9 @@ func main() {
 	if err := ValidateProductionSecurity(cfg.AppEnv, cfg.JWTSecret, cfg.AdminAPIKey, cfg.AdminPassword, cfg.MQTTPassword); err != nil {
 		log.Fatalf("[SECURITY FATAL] %v", err)
 	}
+	if err := ValidateProductionHosting(cfg.AppEnv, cfg.CORSAllowedOrigins, cfg.RedisHost, cfg.RedisPassword); err != nil {
+		log.Fatalf("[SECURITY FATAL] %v", err)
+	}
 	log.Printf("Starting IoT Backend Service on port %s (env: %s)...", cfg.ServerPort, cfg.AppEnv)
 
 	var db *sql.DB
@@ -229,8 +277,19 @@ func main() {
 		}
 	}()
 
-	// Decouple MQTT from DB: initialize MQTT service with authenticated broker connection & dynamic security sync
-	mqttSvc := mqtt.NewMQTTServiceWithAuth(cfg.MQTTBrokerURL, cfg.MQTTClientID, cfg.MQTTUsername, cfg.MQTTPassword, cfg.MQTTDynSecEnabled, api)
+	// Decouple MQTT from DB: initialize MQTT service with authenticated broker connection, optional TLS, & dynamic security sync
+	var mqttTLSCfg *tls.Config
+	lowerBroker := strings.ToLower(strings.TrimSpace(cfg.MQTTBrokerURL))
+	if cfg.MQTTTLSCAFile != "" || cfg.MQTTTLSCertFile != "" || cfg.MQTTTLSServerName != "" || cfg.MQTTTLSInsecure ||
+		strings.HasPrefix(lowerBroker, "ssl://") || strings.HasPrefix(lowerBroker, "tls://") || strings.HasPrefix(lowerBroker, "mqtts://") {
+		var tlsErr error
+		mqttTLSCfg, tlsErr = mqtt.LoadMQTTTLSConfig(cfg.MQTTTLSCAFile, cfg.MQTTTLSCertFile, cfg.MQTTTLSKeyFile, cfg.MQTTTLSServerName, cfg.MQTTTLSInsecure)
+		if tlsErr != nil {
+			log.Fatalf("[MQTT TLS FATAL] %v", tlsErr)
+		}
+		log.Printf("[MQTT TLS] Encrypted broker transport enabled (CA=%q, insecure=%v)", cfg.MQTTTLSCAFile, cfg.MQTTTLSInsecure)
+	}
+	mqttSvc := mqtt.NewMQTTServiceWithTLS(cfg.MQTTBrokerURL, cfg.MQTTClientID, cfg.MQTTUsername, cfg.MQTTPassword, cfg.MQTTDynSecEnabled, mqttTLSCfg, api)
 	api.SetMQTTPublisher(mqttSvc)
 	if err := mqttSvc.Start(); err != nil {
 		log.Printf("[MQTT] Notice: Broker not yet connected (%s): %v. Auto-reconnect retry loop active.", cfg.MQTTBrokerURL, err)

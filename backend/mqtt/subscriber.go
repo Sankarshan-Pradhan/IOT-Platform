@@ -1,9 +1,12 @@
 package mqtt
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -34,11 +37,66 @@ type MQTTService struct {
 	dynsecEnabled bool
 }
 
+// LoadMQTTTLSConfig constructs a TLS 1.2+ configuration for MQTTS broker connections.
+// Supports a custom CA bundle (for self-signed/private CAs), optional client certificates (mTLS), and ServerName override.
+func LoadMQTTTLSConfig(caFile, certFile, keyFile, serverName string, insecureSkipVerify bool) (*tls.Config, error) {
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: insecureSkipVerify,
+	}
+	if s := strings.TrimSpace(serverName); s != "" {
+		tlsCfg.ServerName = s
+	}
+
+	caPath := strings.TrimSpace(caFile)
+	if caPath != "" {
+		caPEM, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read MQTT CA certificate %q: %w", caPath, err)
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("failed to parse PEM certificates from MQTT CA file %q", caPath)
+		}
+		tlsCfg.RootCAs = pool
+	}
+
+	cPath := strings.TrimSpace(certFile)
+	kPath := strings.TrimSpace(keyFile)
+	if cPath != "" || kPath != "" {
+		if cPath == "" || kPath == "" {
+			return nil, fmt.Errorf("both MQTT client cert and key files must be specified")
+		}
+		cert, err := tls.LoadX509KeyPair(cPath, kPath)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load MQTT client certificate/key: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+
+	return tlsCfg, nil
+}
+
+func isTLSBrokerURL(brokerURL string) bool {
+	lower := strings.ToLower(strings.TrimSpace(brokerURL))
+	return strings.HasPrefix(lower, "ssl://") ||
+		strings.HasPrefix(lower, "tls://") ||
+		strings.HasPrefix(lower, "mqtts://") ||
+		strings.HasPrefix(lower, "wss://")
+}
+
 func NewMQTTService(brokerURL, clientID string, processor IngestionProcessor) *MQTTService {
 	return NewMQTTServiceWithAuth(brokerURL, clientID, "", "", false, processor)
 }
 
 func NewMQTTServiceWithAuth(brokerURL, clientID, username, password string, dynsecEnabled bool, processor IngestionProcessor) *MQTTService {
+	return NewMQTTServiceWithTLS(brokerURL, clientID, username, password, dynsecEnabled, nil, processor)
+}
+
+func NewMQTTServiceWithTLS(brokerURL, clientID, username, password string, dynsecEnabled bool, tlsCfg *tls.Config, processor IngestionProcessor) *MQTTService {
 	svc := &MQTTService{
 		processor:     processor,
 		dynsecEnabled: dynsecEnabled,
@@ -50,6 +108,11 @@ func NewMQTTServiceWithAuth(brokerURL, clientID, username, password string, dyns
 	if strings.TrimSpace(username) != "" {
 		opts.SetUsername(strings.TrimSpace(username))
 		opts.SetPassword(password)
+	}
+	if tlsCfg != nil {
+		opts.SetTLSConfig(tlsCfg)
+	} else if isTLSBrokerURL(brokerURL) {
+		opts.SetTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12})
 	}
 	opts.SetAutoReconnect(true)
 	opts.SetKeepAlive(60 * time.Second)

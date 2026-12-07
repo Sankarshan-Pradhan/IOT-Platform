@@ -145,7 +145,7 @@ export default function DeviceControlPanel({
   const loadFirmwarePackages = useCallback(async () => {
     setIsLoadingFirmwares(true);
     try {
-      const list = await fetchFirmwares();
+      const list = await fetchFirmwares(tenantId);
       setFirmwares(list);
       if (list.length > 0) {
         setSelectedFirmwareId((prev) => (prev && list.some((f) => f.id === prev) ? prev : list[0].id));
@@ -155,7 +155,7 @@ export default function DeviceControlPanel({
     } finally {
       setIsLoadingFirmwares(false);
     }
-  }, []);
+  }, [tenantId]);
 
   useEffect(() => {
     if (isOtaModalOpen) {
@@ -274,6 +274,9 @@ export default function DeviceControlPanel({
     try {
       const formData = new FormData();
       formData.append('binary', uploadBinFile);
+      if (tenantId) {
+        formData.append('tenant_id', tenantId);
+      }
       formData.append('version', uploadVersion.trim() || 'v1.1.0');
       formData.append('device_type', uploadDeviceType.trim() || 'esp32');
       if (uploadDescription.trim()) {

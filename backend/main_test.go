@@ -56,3 +56,31 @@ func TestCORSAndSecurityHeadersMiddleware(t *testing.T) {
 		t.Errorf("expected no Access-Control-Allow-Origin for disallowed origin, got %q", badRec.Header().Get("Access-Control-Allow-Origin"))
 	}
 }
+
+func TestValidateProductionHosting(t *testing.T) {
+	// Development mode permits wildcard CORS and empty Redis password
+	if err := ValidateProductionHosting("development", "*", "localhost", ""); err != nil {
+		t.Fatalf("expected development mode to allow default hosting settings, got: %v", err)
+	}
+
+	// Production rejects wildcard CORS
+	if err := ValidateProductionHosting("production", "*", "redis", "strong_redis_password_123"); err == nil {
+		t.Fatalf("expected production mode to reject wildcard CORS_ALLOWED_ORIGINS")
+	}
+	if err := ValidateProductionHosting("production", "https://iot.example.com,*", "redis", "strong_redis_password_123"); err == nil {
+		t.Fatalf("expected production mode to reject comma-list wildcard CORS_ALLOWED_ORIGINS")
+	}
+
+	// Production rejects empty or short REDIS_PASSWORD when RedisHost is set
+	if err := ValidateProductionHosting("production", "https://iot.example.com", "redis", ""); err == nil {
+		t.Fatalf("expected production mode to reject empty REDIS_PASSWORD")
+	}
+	if err := ValidateProductionHosting("production", "https://iot.example.com", "redis", "shortpass"); err == nil {
+		t.Fatalf("expected production mode to reject short REDIS_PASSWORD")
+	}
+
+	// Production accepts explicit CORS origin and strong Redis password
+	if err := ValidateProductionHosting("production", "https://iot.example.com", "redis", "strong_redis_password_123"); err != nil {
+		t.Fatalf("expected production mode to accept hardened hosting settings, got: %v", err)
+	}
+}

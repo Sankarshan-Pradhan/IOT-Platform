@@ -1,7 +1,16 @@
 package mqtt
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -322,5 +331,56 @@ func TestMQTTAuthenticatedIngestionAndTenantAck(t *testing.T) {
 	}
 	if proc.lastAckTenantID != "t-corp-01" || proc.lastAckDeviceID != "esp32-01" {
 		t.Errorf("unexpected tenant/device on ACK: tenant=%q device=%q", proc.lastAckTenantID, proc.lastAckDeviceID)
+	}
+}
+
+func TestLoadMQTTTLSConfigAndSchemeDetection(t *testing.T) {
+	if !isTLSBrokerURL("ssl://mosquitto:8883") || !isTLSBrokerURL("mqtts://broker.example.com:8883") {
+		t.Fatalf("expected ssl:// and mqtts:// URLs to be detected as TLS")
+	}
+	if isTLSBrokerURL("tcp://mosquitto:1883") {
+		t.Fatalf("did not expect tcp:// URL to be detected as TLS")
+	}
+
+	// Generate a temporary self-signed CA certificate PEM for testing
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate test ECDSA key: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "iot-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("failed to create test CA cert: %v", err)
+	}
+	caPath := filepath.Join(t.TempDir(), "ca.crt")
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(caPath, caPEM, 0600); err != nil {
+		t.Fatalf("failed to write test CA file: %v", err)
+	}
+
+	tlsCfg, err := LoadMQTTTLSConfig(caPath, "", "", "mqtt.iot.example.com", false)
+	if err != nil {
+		t.Fatalf("expected valid CA PEM to load cleanly, got error: %v", err)
+	}
+	if tlsCfg == nil || tlsCfg.RootCAs == nil {
+		t.Fatalf("expected non-nil TLS config and RootCAs pool")
+	}
+	if tlsCfg.ServerName != "mqtt.iot.example.com" {
+		t.Errorf("expected ServerName mqtt.iot.example.com, got %q", tlsCfg.ServerName)
+	}
+
+	if _, err := LoadMQTTTLSConfig(filepath.Join(t.TempDir(), "missing.crt"), "", "", "", false); err == nil {
+		t.Fatalf("expected missing CA file to return an error")
+	}
+	if _, err := LoadMQTTTLSConfig("", "/tmp/client.crt", "", "", false); err == nil {
+		t.Fatalf("expected mismatched client cert without key to return an error")
 	}
 }

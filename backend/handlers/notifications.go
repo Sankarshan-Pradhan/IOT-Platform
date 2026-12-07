@@ -431,6 +431,15 @@ type FCMDeviceToken struct {
 	LastUsedAt time.Time `json:"last_used_at"`
 }
 
+func getFrontendBaseURL() string {
+	for _, envKey := range []string{"FRONTEND_URL", "PUBLIC_SERVER_URL"} {
+		if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
+			return strings.TrimRight(raw, "/")
+		}
+	}
+	return "http://localhost:3000"
+}
+
 // DispatchFCMPushNotification sends mobile push alerts to operators via Firebase Cloud Messaging
 func (h *APIHandler) DispatchFCMPushNotification(alarm models.Alarm) {
 	go func() {
@@ -497,6 +506,7 @@ func (h *APIHandler) DispatchFCMPushNotification(alarm models.Alarm) {
 		}
 
 		client := &http.Client{Timeout: 6 * time.Second}
+		frontendURL := getFrontendBaseURL()
 
 		for _, tok := range tokens {
 			// Mode A: Google Cloud Firebase HTTP v1 API with Service Account (Production Recommended)
@@ -519,7 +529,7 @@ func (h *APIHandler) DispatchFCMPushNotification(alarm models.Alarm) {
 						},
 						"webpush": map[string]interface{}{
 							"fcm_options": map[string]interface{}{
-								"link": "http://localhost:3000",
+								"link": frontendURL,
 							},
 						},
 					},
@@ -562,7 +572,7 @@ func (h *APIHandler) DispatchFCMPushNotification(alarm models.Alarm) {
 						"title":        pushTitle,
 						"body":         pushBody,
 						"sound":        "default",
-						"click_action": "http://localhost:3000",
+						"click_action": frontendURL,
 					},
 					"data": map[string]interface{}{
 						"alarm_id":  alarm.ID,

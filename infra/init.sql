@@ -411,6 +411,7 @@ CREATE INDEX IF NOT EXISTS idx_notification_channels_tenant ON notification_chan
 -- 12. Firmware Packages Table (OTA Firmware Binaries)
 CREATE TABLE IF NOT EXISTS firmware_packages (
     id VARCHAR(64) PRIMARY KEY,
+    tenant_id VARCHAR(64),
     version VARCHAR(64) NOT NULL,
     device_type VARCHAR(64) NOT NULL DEFAULT 'ESP32',
     filename VARCHAR(255) NOT NULL,
@@ -420,7 +421,9 @@ CREATE TABLE IF NOT EXISTS firmware_packages (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE firmware_packages ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(64);
 CREATE INDEX IF NOT EXISTS idx_firmware_version ON firmware_packages(version);
+CREATE INDEX IF NOT EXISTS idx_firmware_tenant ON firmware_packages(tenant_id);
 
 -- 13. Firebase Cloud Messaging (FCM) Device Tokens & Mobile Alert Subscriptions
 CREATE TABLE IF NOT EXISTS fcm_tokens (

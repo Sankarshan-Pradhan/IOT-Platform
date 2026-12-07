@@ -22,6 +22,7 @@ If you are new to the platform or exploring specific subsystems, each component 
 
 | Subsystem / Module | Deep-Dive Documentation | Key Topics Covered |
 | :--- | :--- | :--- |
+| **📖 Complete User Guide** | **[`USER_GUIDE.md`](./USER_GUIDE.md)** | Step-by-step walkthrough for end users: Docker/local setup, workspaces, channels, claim tokens, ESP32/simulator onboarding, Live Dashboard, OTA updates, alerts & troubleshooting. |
 | **⚙️ Backend API & Ingestion** | **[`backend/README.md`](./backend/README.md)** | Go 1.24 REST API, Paho MQTT subscriber, Mosquitto DynSec provisioning, tenant-scoped SSE, Redis L1 cache, BOLA security, and 50 unit tests. |
 | **📊 Frontend Dashboard** | **[`frontend/README.md`](./frontend/README.md)** | React 18 + Vite 6 UI, Operator Cockpit, auto-scaling radial gauges, Chart.js trends, FCM push manager, and Nginx reverse proxy. |
 | **📡 Edge Firmware (Root)** | **[`firmware/README.md`](./firmware/README.md)** | ESP32 + DHT22 architecture, 8s DHCP reconnect backoff, MQTT LWT status, two-way downlink actuation, and offline node simulator. |

@@ -659,9 +659,12 @@ export async function uploadFirmware(formData) {
   return await res.json();
 }
 
-export async function fetchFirmwares() {
+export async function fetchFirmwares(tenantId = '') {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/v1/ota/firmware`, {
+    const url = tenantId
+      ? `${API_BASE_URL}/api/v1/ota/firmware?tenant_id=${encodeURIComponent(tenantId)}`
+      : `${API_BASE_URL}/api/v1/ota/firmware`;
+    const res = await fetch(url, {
       headers: getAuthHeaders(),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);

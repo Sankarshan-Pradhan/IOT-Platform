@@ -1,4 +1,4 @@
-# Root Docker Compose orchestrating all 4 production IoT services
+# Root Docker Compose orchestrating all 5 IoT platform services
 # Usage: docker compose up --build
 services:
   postgres:
@@ -46,7 +46,14 @@ services:
     image: redis:7-alpine
     container_name: iot_redis
     restart: unless-stopped
-    command: redis-server --appendonly yes
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-}"
+    command:
+      [
+        "sh",
+        "-c",
+        "if [ -n \"$$REDIS_PASSWORD\" ]; then exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\"; else exec redis-server --appendonly yes; fi"
+      ]
     ports:
       - "${REDIS_PORT:-6379}:6379"
     volumes:
@@ -77,17 +84,20 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-iot_platform}
       REDIS_HOST: redis
       REDIS_PORT: "6379"
-      REDIS_PASSWORD: ""
+      REDIS_PASSWORD: "${REDIS_PASSWORD:-}"
       FCM_SERVER_KEY: "${FCM_SERVER_KEY:-}"
       FCM_CREDENTIALS_FILE: "${FCM_CREDENTIALS_FILE:-/etc/fcm/service-account.json}"
       FCM_SERVICE_ACCOUNT_JSON: "${FCM_SERVICE_ACCOUNT_JSON:-}"
       MQTT_HOST: mosquitto
-      MQTT_PORT: "1883"
-      MQTT_BROKER_URL: "tcp://mosquitto:1883"
+      MQTT_PORT: "${MQTT_PORT:-1883}"
+      MQTT_BROKER_URL: "${MQTT_BROKER_URL:-tcp://mosquitto:1883}"
       MQTT_CLIENT_ID: "iot-backend-service"
       MQTT_USERNAME: "${MQTT_USERNAME:-admin}"
       MQTT_PASSWORD: "${MQTT_PASSWORD:-iot_mqtt_admin_2026}"
       MQTT_DYNSEC_ENABLED: "${MQTT_DYNSEC_ENABLED:-true}"
+      MQTT_TLS_CA_FILE: "${MQTT_TLS_CA_FILE:-}"
+      MQTT_TLS_SERVER_NAME: "${MQTT_TLS_SERVER_NAME:-}"
+      MQTT_TLS_INSECURE: "${MQTT_TLS_INSECURE:-false}"
       ADMIN_API_KEY: "${ADMIN_API_KEY:-iot_admin_secret_key_2026}"
       ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:-admin123}"
@@ -95,6 +105,7 @@ services:
       APP_ENV: "${APP_ENV:-development}"
       CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-*}"
       PUBLIC_SERVER_URL: "${PUBLIC_SERVER_URL:-}"
+      FRONTEND_URL: "${FRONTEND_URL:-http://localhost:3000}"
       ALLOW_AUTO_PROVISION: "${ALLOW_AUTO_PROVISION:-false}"
       REQUIRE_MQTT_DEVICE_TOKEN: "${REQUIRE_MQTT_DEVICE_TOKEN:-false}"
       MAX_TELEMETRY_RECORDS: "${MAX_TELEMETRY_RECORDS:-10000}"
