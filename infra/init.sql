@@ -78,6 +78,7 @@ CREATE TABLE IF NOT EXISTS devices (
     status VARCHAR(50) NOT NULL DEFAULT 'offline',
     auth_token VARCHAR(128),
     auth_token_hash VARCHAR(128),
+    auth_token_enc TEXT,
     firmware_version VARCHAR(64) DEFAULT 'v1.0.0',
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -106,6 +107,12 @@ BEGIN
     ) THEN
         ALTER TABLE devices ADD COLUMN auth_token_hash VARCHAR(128);
         CREATE INDEX IF NOT EXISTS idx_devices_auth_token_hash ON devices(auth_token_hash);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns 
+        WHERE table_name = 'devices' AND column_name = 'auth_token_enc'
+    ) THEN
+        ALTER TABLE devices ADD COLUMN auth_token_enc TEXT;
     END IF;
 END $$;
 

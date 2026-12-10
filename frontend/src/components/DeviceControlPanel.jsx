@@ -18,11 +18,14 @@ import {
   Copy,
   Check,
   Trash2,
-  FileCode
+  FileCode,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { 
   sendDeviceCommand, 
   fetchDeviceCommands, 
+  revealDeviceToken,
   regenerateDeviceToken, 
   triggerDeviceOTA,
   fetchFirmwares,
@@ -60,11 +63,14 @@ export default function DeviceControlPanel({
   const [uploadDescription, setUploadDescription] = useState('');
   const [otaModalError, setOtaModalError] = useState('');
   const [tokenCopied, setTokenCopied] = useState(false);
+  const [showTokenText, setShowTokenText] = useState(false);
+  const [isRevealingToken, setIsRevealingToken] = useState(false);
   const [statusMessage, setStatusMessage] = useState(null);
   const [currentToken, setCurrentToken] = useState(authToken || '');
 
   useEffect(() => {
     setCurrentToken(authToken || '');
+    setShowTokenText(Boolean(authToken && !authToken.includes('••••')));
   }, [authToken, deviceId]);
 
   const syncHardwareStateFromCommands = useCallback((cmdList) => {
@@ -216,20 +222,67 @@ export default function DeviceControlPanel({
 
   const isTokenMasked = !currentToken || currentToken.includes('••••');
 
-  const handleCopyToken = () => {
-    if (isTokenMasked) {
-      setStatusMessage({
-        type: 'error',
-        text: 'Full token is only displayed on creation or rotation. Click "Rotate" to issue a new copyable token.',
-      });
-      setTimeout(() => setStatusMessage(null), 4000);
+  const maskDisplayToken = (tok) => {
+    if (!tok) return '';
+    if (tok.includes('••••')) return tok;
+    if (tok.length <= 12) return '••••';
+    return `${tok.slice(0, 8)}••••${tok.slice(-4)}`;
+  };
+
+  const fetchAndCacheToken = async () => {
+    setIsRevealingToken(true);
+    try {
+      const res = await revealDeviceToken(deviceId, tenantId || '');
+      const fullToken = res?.auth_token;
+      if (!fullToken) {
+        throw new Error('Auth token unavailable');
+      }
+      setCurrentToken(fullToken);
+      if (onTokenRotated) {
+        onTokenRotated(deviceId, fullToken);
+      }
+      return fullToken;
+    } finally {
+      setIsRevealingToken(false);
+    }
+  };
+
+  const handleToggleRevealToken = async () => {
+    if (!isTokenMasked) {
+      setShowTokenText((prev) => !prev);
       return;
     }
-    navigator.clipboard.writeText(currentToken);
+    try {
+      await fetchAndCacheToken();
+      setShowTokenText(true);
+    } catch (err) {
+      setStatusMessage({
+        type: 'error',
+        text: err.message || 'Click "Rotate" to generate a viewable token.',
+      });
+      setTimeout(() => setStatusMessage(null), 5000);
+    }
+  };
+
+  const handleCopyToken = async () => {
+    let tokenToCopy = currentToken;
+    if (isTokenMasked) {
+      try {
+        tokenToCopy = await fetchAndCacheToken();
+      } catch (err) {
+        setStatusMessage({
+          type: 'error',
+          text: err.message || 'Click "Rotate" to generate a new copyable token.',
+        });
+        setTimeout(() => setStatusMessage(null), 5000);
+        return;
+      }
+    }
+    navigator.clipboard.writeText(tokenToCopy);
     setTokenCopied(true);
     setStatusMessage({
       type: 'success',
-      text: `Auth token copied: ${currentToken.substring(0, 16)}...`,
+      text: `Auth token copied: ${tokenToCopy.substring(0, 16)}...`,
     });
     setTimeout(() => setTokenCopied(false), 2500);
     setTimeout(() => setStatusMessage(null), 3500);
@@ -241,6 +294,7 @@ export default function DeviceControlPanel({
       const res = await regenerateDeviceToken(deviceId, tenantId || '');
       const newToken = res.auth_token;
       setCurrentToken(newToken);
+      setShowTokenText(true);
       if (onTokenRotated) {
         onTokenRotated(deviceId, newToken);
       }
@@ -540,24 +594,34 @@ export default function DeviceControlPanel({
             <h4 className="text-xs font-bold text-slate-800">Token & Firmware Flashing</h4>
             <p className="text-[11px] text-slate-500 mt-0.5">Secure per-device token & remote OTA updates.</p>
 
-            <div className="mt-2.5 flex items-center gap-1">
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
               <button
-                onClick={handleCopyToken}
-                className={`px-2 py-1 rounded-lg border text-[11px] font-semibold flex items-center gap-1 transition ${
-                  isTokenMasked
-                    ? 'bg-slate-100 border-slate-200 text-slate-400 hover:bg-slate-200'
-                    : 'bg-white border-slate-200 hover:bg-slate-100 text-slate-700'
-                }`}
-                title={isTokenMasked ? 'Token is hashed at rest — click Rotate to generate a new copyable token' : 'Copy Device Auth Token'}
+                type="button"
+                onClick={handleToggleRevealToken}
+                disabled={isRevealingToken || isLoading}
+                className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                title={showTokenText && !isTokenMasked ? 'Hide Device Auth Token' : 'Reveal Device Auth Token'}
               >
-                {tokenCopied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3 text-slate-500" />}
-                <span>{tokenCopied ? 'Copied' : isTokenMasked ? 'Masked' : 'Copy Token'}</span>
+                {showTokenText && !isTokenMasked ? <EyeOff className="w-3 h-3 text-slate-500" /> : <Eye className="w-3 h-3 text-emerald-600" />}
+                <span>{isRevealingToken ? 'Loading...' : showTokenText && !isTokenMasked ? 'Hide' : 'Show'}</span>
               </button>
 
               <button
+                type="button"
+                onClick={handleCopyToken}
+                disabled={isRevealingToken || isLoading}
+                className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                title="Copy Device Auth Token"
+              >
+                {tokenCopied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3 text-slate-500" />}
+                <span>{tokenCopied ? 'Copied' : 'Copy Token'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={handleRotateToken}
-                disabled={isLoading}
-                className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold flex items-center gap-1 transition"
+                disabled={isLoading || isRevealingToken}
+                className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
                 title="Rotate Auth Token"
               >
                 <Key className="w-3 h-3 text-amber-600" />
@@ -565,8 +629,8 @@ export default function DeviceControlPanel({
               </button>
             </div>
             {currentToken && (
-              <p className="mt-1.5 text-[10px] font-mono text-slate-500 truncate" title={currentToken}>
-                {currentToken}
+              <p className="mt-1.5 text-[10px] font-mono text-slate-600 bg-white border border-slate-200 rounded-md px-2 py-1 break-all select-all" title={showTokenText && !isTokenMasked ? currentToken : 'Click Show to reveal full token'}>
+                {showTokenText && !isTokenMasked ? currentToken : maskDisplayToken(currentToken)}
               </p>
             )}
           </div>

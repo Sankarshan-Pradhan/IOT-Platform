@@ -1,10 +1,14 @@
 import React, { useState } from 'react';
-import { Cpu, Plus, Wifi, Copy, Check, ShieldCheck, ArrowRight, Key, Trash2, Radio, Pencil, X } from 'lucide-react';
+import { Cpu, Plus, Wifi, Copy, Check, ShieldCheck, ArrowRight, Key, Trash2, Radio, Pencil, X, Eye, EyeOff, RotateCw } from 'lucide-react';
+import { revealDeviceToken, regenerateDeviceToken } from '../api';
 
 export default function DevicesView({
   devices,
   channels = [],
   latestDataMap,
+  activeTenantId = '',
+  freshDeviceTokens = {},
+  onTokenRotated,
   onOpenAddDevice,
   onSelectDevice,
   onNavigateToDashboard,
@@ -18,6 +22,10 @@ export default function DevicesView({
   const [editName, setEditName] = useState('');
   const [editType, setEditType] = useState('');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [revealedTokens, setRevealedTokens] = useState({});
+  const [visibleTokens, setVisibleTokens] = useState({});
+  const [loadingTokenId, setLoadingTokenId] = useState(null);
+  const [tokenFeedback, setTokenFeedback] = useState({});
 
   const openEditModal = (device) => {
     setEditingDevice(device);
@@ -42,10 +50,117 @@ export default function DevicesView({
     }
   };
 
-  const handleCopy = (id) => {
+  const handleCopy = (id, keySuffix = '') => {
     navigator.clipboard.writeText(id);
-    setCopiedId(id);
+    const copyKey = keySuffix ? `${keySuffix}:${id}` : id;
+    setCopiedId(copyKey);
     setTimeout(() => setCopiedId(null), 2000);
+  };
+
+  const maskDisplayToken = (tok) => {
+    if (!tok) return 'Not provisioned';
+    if (tok.includes('••••')) return tok;
+    if (tok.length <= 12) return '••••';
+    return `${tok.slice(0, 8)}••••${tok.slice(-4)}`;
+  };
+
+  const setCardTokenNotice = (deviceId, type, text) => {
+    setTokenFeedback((prev) => ({ ...prev, [deviceId]: { type, text } }));
+    setTimeout(() => {
+      setTokenFeedback((prev) => {
+        if (!prev[deviceId]) return prev;
+        const next = { ...prev };
+        delete next[deviceId];
+        return next;
+      });
+    }, 4000);
+  };
+
+  const getKnownRawToken = (device) => {
+    const fresh = freshDeviceTokens[device.device_id];
+    if (fresh && !fresh.includes('••••')) return fresh;
+    const revealed = revealedTokens[device.device_id];
+    if (revealed && !revealed.includes('••••')) return revealed;
+    if (device.auth_token && !device.auth_token.includes('••••')) return device.auth_token;
+    return '';
+  };
+
+  const handleToggleTokenVisibility = async (device) => {
+    const devId = device.device_id;
+    const isCurrentlyVisible = Boolean(visibleTokens[devId]);
+    if (isCurrentlyVisible) {
+      setVisibleTokens((prev) => ({ ...prev, [devId]: false }));
+      return;
+    }
+
+    const existing = getKnownRawToken(device);
+    if (existing) {
+      setVisibleTokens((prev) => ({ ...prev, [devId]: true }));
+      return;
+    }
+
+    setLoadingTokenId(devId);
+    try {
+      const res = await revealDeviceToken(devId, device.tenant_id || activeTenantId || '');
+      if (res?.auth_token) {
+        setRevealedTokens((prev) => ({ ...prev, [devId]: res.auth_token }));
+        setVisibleTokens((prev) => ({ ...prev, [devId]: true }));
+        if (onTokenRotated) onTokenRotated(devId, res.auth_token);
+      }
+    } catch (err) {
+      setCardTokenNotice(devId, 'error', err.message || 'Click Rotate to generate a viewable token.');
+    } finally {
+      setLoadingTokenId(null);
+    }
+  };
+
+  const handleCopyAuthToken = async (device) => {
+    const devId = device.device_id;
+    let rawTok = getKnownRawToken(device);
+    if (!rawTok) {
+      setLoadingTokenId(devId);
+      try {
+        const res = await revealDeviceToken(devId, device.tenant_id || activeTenantId || '');
+        rawTok = res?.auth_token || '';
+        if (rawTok) {
+          setRevealedTokens((prev) => ({ ...prev, [devId]: rawTok }));
+          if (onTokenRotated) onTokenRotated(devId, rawTok);
+        }
+      } catch (err) {
+        setCardTokenNotice(devId, 'error', err.message || 'Click Rotate to generate a copyable token.');
+        setLoadingTokenId(null);
+        return;
+      } finally {
+        setLoadingTokenId(null);
+      }
+    }
+    if (!rawTok) return;
+    navigator.clipboard.writeText(rawTok);
+    setCopiedId(`token:${devId}`);
+    setCardTokenNotice(devId, 'success', 'Auth token copied to clipboard.');
+    setTimeout(() => setCopiedId(null), 2000);
+  };
+
+  const handleRotateAuthToken = async (device) => {
+    const devId = device.device_id;
+    setLoadingTokenId(devId);
+    try {
+      const res = await regenerateDeviceToken(devId, device.tenant_id || activeTenantId || '');
+      const newTok = res?.auth_token;
+      if (newTok) {
+        setRevealedTokens((prev) => ({ ...prev, [devId]: newTok }));
+        setVisibleTokens((prev) => ({ ...prev, [devId]: true }));
+        if (onTokenRotated) onTokenRotated(devId, newTok);
+        navigator.clipboard.writeText(newTok);
+        setCopiedId(`token:${devId}`);
+        setCardTokenNotice(devId, 'success', 'New token generated & copied to clipboard.');
+        setTimeout(() => setCopiedId(null), 2500);
+      }
+    } catch (err) {
+      setCardTokenNotice(devId, 'error', `Rotate failed: ${err.message}`);
+    } finally {
+      setLoadingTokenId(null);
+    }
   };
 
   return (
@@ -262,6 +377,104 @@ export default function DevicesView({
                       </span>
                     )}
                   </div>
+
+                  {/* Device Auth Token & Credentials */}
+                  {(() => {
+                    const knownRaw = getKnownRawToken(device);
+                    const isVisible = Boolean(visibleTokens[device.device_id]) && Boolean(knownRaw);
+                    const tokenDisplay = isVisible ? knownRaw : maskDisplayToken(knownRaw || device.auth_token);
+                    const isBusy = loadingTokenId === device.device_id;
+                    const notice = tokenFeedback[device.device_id];
+                    const effectiveTenantId = device.tenant_id || activeTenantId;
+
+                    return (
+                      <div className="mt-3 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
+                            <Key className="w-3 h-3 text-amber-500" />
+                            <span>Auth Token</span>
+                          </span>
+
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleTokenVisibility(device)}
+                              disabled={isBusy}
+                              className="px-1.5 py-0.5 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[10px] font-semibold text-slate-600 inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                              title={isVisible ? 'Hide Auth Token' : 'Show Auth Token'}
+                            >
+                              {isVisible ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3 text-emerald-600" />}
+                              <span>{isBusy ? '...' : isVisible ? 'Hide' : 'Show'}</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => handleCopyAuthToken(device)}
+                              disabled={isBusy}
+                              className="px-1.5 py-0.5 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[10px] font-semibold text-slate-600 inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                              title="Copy Auth Token"
+                            >
+                              {copiedId === `token:${device.device_id}` ? (
+                                <Check className="w-3 h-3 text-emerald-600" />
+                              ) : (
+                                <Copy className="w-3 h-3" />
+                              )}
+                              <span>{copiedId === `token:${device.device_id}` ? 'Copied' : 'Copy'}</span>
+                            </button>
+
+                            {!isAdmin && (
+                              <button
+                                type="button"
+                                onClick={() => handleRotateAuthToken(device)}
+                                disabled={isBusy}
+                                className="px-1.5 py-0.5 rounded bg-white border border-slate-200 hover:bg-amber-50 text-[10px] font-semibold text-amber-700 inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                                title="Rotate Auth Token (generates a new token)"
+                              >
+                                <RotateCw className={`w-3 h-3 ${isBusy ? 'animate-spin' : ''}`} />
+                                <span>Rotate</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 break-all select-all">
+                          {tokenDisplay}
+                        </div>
+
+                        {effectiveTenantId && (
+                          <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 pt-0.5">
+                            <span className="font-mono truncate" title={`Tenant: ${effectiveTenantId}`}>
+                              Tenant: {effectiveTenantId.slice(0, 8)}…
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopy(effectiveTenantId, 'tenant')}
+                              className="text-slate-500 hover:text-slate-800 font-semibold inline-flex items-center gap-1 flex-shrink-0 cursor-pointer"
+                              title="Copy Workspace Tenant ID"
+                            >
+                              {copiedId === `tenant:${effectiveTenantId}` ? (
+                                <>
+                                  <Check className="w-2.5 h-2.5 text-emerald-600" />
+                                  <span className="text-emerald-600">Copied Tenant ID</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-2.5 h-2.5" />
+                                  <span>Copy Tenant ID</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        )}
+
+                        {notice && (
+                          <p className={`text-[10px] font-medium ${notice.type === 'error' ? 'text-rose-600' : 'text-emerald-600'}`}>
+                            {notice.text}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Action: Open in Dashboard */}

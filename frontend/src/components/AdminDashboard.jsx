@@ -51,6 +51,7 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
   const [copiedId, setCopiedId] = useState(null);
   const [telemetryStats, setTelemetryStats] = useState(null);
   const [isPruning, setIsPruning] = useState(false);
+  const [usersLoadError, setUsersLoadError] = useState('');
 
   const handleCopy = (text) => {
     navigator.clipboard.writeText(text);
@@ -74,19 +75,25 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
   // Load Admin System Data (Manual or on Mount — NO 5-second auto-polling)
   const loadAdminData = useCallback(async () => {
     setIsRefreshing(true);
+    setUsersLoadError('');
     try {
       // Fetch system health, users, and telemetry stats concurrently in a single batch
-      const [h, users, stats] = await Promise.all([
+      const [h, usersResult, stats] = await Promise.all([
         fetchHealth(),
-        fetchUsers(),
+        fetchUsers({ throwOnError: true }).catch((err) => ({ __error: err.message || 'Failed to load users' })),
         fetchTelemetryStats(),
       ]);
 
       if (h) setHealth(h);
-      if (Array.isArray(users)) setUserList(users);
+      if (usersResult && usersResult.__error) {
+        setUsersLoadError(usersResult.__error);
+      } else if (Array.isArray(usersResult)) {
+        setUserList(usersResult);
+      }
       if (stats) setTelemetryStats(stats);
     } catch (err) {
       console.warn('[AdminDashboard] Error loading admin data:', err);
+      setUsersLoadError(err.message || 'Error loading admin data');
     } finally {
       setIsRefreshing(false);
     }
@@ -350,6 +357,29 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
         {/* Dynamic Admin Body */}
         <main className="max-w-7xl mx-auto w-full px-4 sm:px-6 py-6 space-y-6 flex-1">
           
+          {/* Database Persistence / Fetch Error Diagnostics */}
+          {health && !isDbOk && (
+            <div className="p-4 rounded-2xl border bg-amber-50 border-amber-300 text-amber-900 flex items-start gap-3 shadow-xs">
+              <AlertTriangle className="w-5 h-5 text-amber-600 flex-shrink-0 mt-0.5" />
+              <div className="text-xs space-y-1">
+                <p className="font-bold">Temporary In-Memory Mode Active (PostgreSQL Not Connected)</p>
+                <p className="text-amber-800">
+                  Registered users, workspaces, and devices are currently stored only in server RAM and will disappear whenever the server restarts or sleeps. Connect a PostgreSQL database via <code className="font-mono bg-white/80 px-1 rounded">DATABASE_URL</code> (or <code className="font-mono bg-white/80 px-1 rounded">POSTGRES_*</code>) on your backend service so all systems share persistent accounts.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {usersLoadError && (
+            <div className="p-4 rounded-2xl border bg-rose-50 border-rose-300 text-rose-900 flex items-start gap-3 shadow-xs">
+              <AlertCircle className="w-5 h-5 text-rose-600 flex-shrink-0 mt-0.5" />
+              <div className="text-xs">
+                <p className="font-bold">Could not load user directory from backend</p>
+                <p className="text-rose-800 mt-0.5">{usersLoadError}</p>
+              </div>
+            </div>
+          )}
+
           {/* Toast Notification Banner (Absolute or Stable) */}
           {toastMessage && (
             <div className={`p-4 rounded-2xl border flex items-center justify-between gap-3 shadow-xs ${

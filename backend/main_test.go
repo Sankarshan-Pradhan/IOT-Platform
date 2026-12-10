@@ -84,3 +84,37 @@ func TestValidateProductionHosting(t *testing.T) {
 		t.Fatalf("expected production mode to accept hardened hosting settings, got: %v", err)
 	}
 }
+
+func TestBuildPostgresDSN(t *testing.T) {
+	// 1. DATABASE_URL takes precedence and injects connect_timeout
+	dsn := buildPostgresDSN(Config{
+		DatabaseURL: "postgres://user:pass@dpg-123.oregon-postgres.render.com/iot_db",
+		DBHost:      "localhost",
+		DBPort:      "5433",
+	})
+	if dsn != "postgres://user:pass@dpg-123.oregon-postgres.render.com/iot_db?connect_timeout=5" {
+		t.Fatalf("unexpected DSN from DATABASE_URL: %q", dsn)
+	}
+
+	// 2. DATABASE_URL respects explicit POSTGRES_SSLMODE if missing from query
+	dsnSSL := buildPostgresDSN(Config{
+		DatabaseURL: "postgres://user:pass@db.example.com/iot_db",
+		DBSSLMode:   "require",
+	})
+	if dsnSSL != "postgres://user:pass@db.example.com/iot_db?connect_timeout=5&sslmode=require" {
+		t.Fatalf("unexpected DSN with sslmode: %q", dsnSSL)
+	}
+
+	// 3. Fallback to individual POSTGRES_* fields with default sslmode=disable
+	fallback := buildPostgresDSN(Config{
+		DBHost:     "localhost",
+		DBPort:     "5433",
+		DBUser:     "iot_user",
+		DBPassword: "secret",
+		DBName:     "iot_platform",
+	})
+	expected := "host=localhost port=5433 user=iot_user password=secret dbname=iot_platform sslmode=disable connect_timeout=5"
+	if fallback != expected {
+		t.Fatalf("expected %q, got %q", expected, fallback)
+	}
+}

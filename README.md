@@ -127,7 +127,7 @@ Click **Add Device** to open the 3-tab device modal (`AddDeviceModal.jsx`):
   - Copy the generated bootstrap claim token (`prov_...`). Your ESP32 exchanges it once via `POST /api/v1/devices/claim` for permanent per-device credentials (`dev_tok_...`) persisted into flash memory (NVS).
 - **Register New (Direct Registration)**:
   - Open the **Register New** tab, enter a **Device Identifier** (e.g. `esp32-dht22-01`) and **Device Display Name**, and click **Register Device**.
-  - Copy the one-time **Device Auth Token** (`dev_tok_...`) and **MQTT Username** (`<tenant_id>:<device_id>`).
+  - Copy the **Device Auth Token** (`dev_tok_...`) and **MQTT Username** (`<tenant_id>:<device_id>`). You can also reveal, copy, or rotate any device's auth token later from **Clients / Devices** or **Live Dashboard → Edge Auth & OTA**.
 - **Existing (Channel Assignment)**:
   - On any channel card, click **Add Device**, pick an existing workspace sensor under the **Existing** tab, and click **Assign Device to Channel** (or click `x` on a channel badge to unlink).
 
@@ -254,7 +254,7 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 
 ### 7. Zero-Touch Device Provisioning, Over-the-Air (OTA) Updates & MQTT ACLs
 - **Claim-Token Bootstrap Onboarding (`POST /api/v1/devices/claim`)**: Operators generate expiring, single-use or batch claim tokens (`prov_...`) in the UI; ESP32 boards connect via WPA2-protected SoftAP captive portal (`IoT-Setup-XXXX` → `http://192.168.4.1`), exchange their claim token + hardware MAC for permanent per-device credentials saved into NVS (`Preferences`), and prevent duplicate `device_id` hijacking (`409 Conflict`).
-- **Enforced Per-Device Authentication & Token Hashing**: HTTP ingestion (`POST /api/v1/devices/{id}/telemetry`, `/command_ack`) and OTA binary downloads (`GET /api/v1/ota/firmware/{file}`) validate `X-Device-Token` / `Authorization: Bearer` against SHA-256 `auth_token_hash` in PostgreSQL. List endpoints mask tokens, revealing raw tokens only once on creation, claim, or rotation (`POST /api/v1/devices/{id}/token`).
+- **Enforced Per-Device Authentication, Token Hashing & Owner Reveal**: HTTP ingestion (`POST /api/v1/devices/{id}/telemetry`, `/command_ack`) and OTA binary downloads (`GET /api/v1/ota/firmware/{file}`) validate `X-Device-Token` / `Authorization: Bearer` against SHA-256 `auth_token_hash` in PostgreSQL. List endpoints (`GET /api/v1/devices`) mask tokens, while AES-256-GCM encrypted token storage (`auth_token_enc`) lets authenticated workspace owners and admins reveal/copy tokens later via `GET /api/v1/devices/{id}/token` (or in **Clients / Devices** and **Edge Auth & OTA**), or rotate anytime via `POST /api/v1/devices/{id}/token`.
 - **Mosquitto Dynamic Security & Per-Tenant ACLs**: Anonymous MQTT is disabled (`allow_anonymous false`); the Go backend dynamically syncs `<tenant_id>:<device_id>` credentials and strict `tenants/<tenant_id>/devices/<device_id>/...` ACLs via `$CONTROL/dynamic-security/v1` on device create, claim, rotation, and deletion.
 - **Persistent Firmware Storage & Integrity**: Dedicated Docker volume (`firmware_data:/app/data/firmware`) preserves uploaded `.bin` firmware packages with SHA-256 checksums (`checksum_sha`) included in OTA commands.
 - **Production Safety Guardrails**: Set `APP_ENV=production` with [`.env.example`](.env.example) and [`docker-compose.prod.yml`](docker-compose.prod.yml) to enforce non-default secrets, restricted `CORS_ALLOWED_ORIGINS`, graceful shutdown, and MQTTS (`8883`) TLS configuration.
@@ -356,6 +356,7 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 | `POST` | `/api/v1/devices/{id}/commands` | Protected | Dispatch downlink hardware actuation command |
 | `GET` | `/api/v1/devices/{id}/commands` | Protected (Scoped) | Query recent downlink command audit trail |
 | `POST` | `/api/v1/devices/{id}/command_ack` | Device Token (`X-Device-Token`) | Authenticated downlink command acknowledgment receipt |
+| `GET` | `/api/v1/devices/{id}/token` | Protected (Scoped) | Decrypt and reveal device auth token & MQTT username to workspace owner/admin |
 | `POST` | `/api/v1/devices/{id}/token` | Protected | Generate / rotate device authentication token |
 | `POST` | `/api/v1/ota/firmware` | Protected | Upload `.bin` firmware binary (<= 10 MB) for OTA distribution |
 | `GET` | `/api/v1/ota/firmware` | Protected | List uploaded OTA firmware packages and SHA-256 checksums |
@@ -395,6 +396,19 @@ cd frontend
 npm install
 npm run dev
 ```
+
+---
+
+## ☁️ Cloud Deployment Notes (e.g. Render + PostgreSQL)
+
+1. **Shared Persistent Database (`DATABASE_URL`):**
+   - Set `DATABASE_URL` (and optionally `POSTGRES_SSLMODE=require`) on the backend service, or supply `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB`.
+   - On startup, `ensureSchemaMigrations()` automatically initializes all core tables (`users`, `tenants`, `channels`, `devices`, `provisioning_tokens`, `telemetry`, `latest_telemetry`, `rules`, `alarms`, `device_commands`, `notification_channels`, `firmware_packages`, `fcm_tokens`) on standard PostgreSQL 16 (no TimescaleDB extension required) so users created on any device appear in **Admin Console** (`admin`) across all systems.
+   - If no database is connected, **Admin Console** displays a **Temporary In-Memory Mode** banner warning that accounts and devices only live in server RAM.
+2. **Frontend Backend URL (`VITE_API_URL`):**
+   - Set `VITE_API_URL` to your deployed backend URL (without a trailing `/`) in your frontend build environment, and redeploy the frontend whenever `VITE_API_URL` changes.
+3. **Keep `JWT_SECRET` Stable:**
+   - Device tokens are encrypted at rest (`auth_token_enc`) using a key derived from `JWT_SECRET`. Keeping `JWT_SECRET` consistent across redeploys ensures saved device tokens remain revealable from **Clients / Devices** and **Live Dashboard**.
 
 ---
 
@@ -471,9 +485,9 @@ iot-platform/
 │   │   ├── components/            # UI components
 │   │   │   ├── AddDeviceModal.jsx     # 3-tab modal: Existing, Register New, Claim Token
 │   │   │   ├── ChannelsView.jsx       # Groups & channels with linked device badges & unlinking
-│   │   │   ├── DevicesView.jsx        # Device inventory with channel/group tags
+│   │   │   ├── DevicesView.jsx        # Device inventory with channel/group tags & auth token reveal/copy/rotate
 │   │   │   ├── DeviceSelector.jsx     # Live dashboard device selector with channel labels
-│   │   │   ├── DeviceControlPanel.jsx # Two-way relay, LED, reboot, OTA & token rotation
+│   │   │   ├── DeviceControlPanel.jsx # Two-way relay, LED, reboot, OTA & token reveal/rotation
 │   │   │   ├── MetricGauges.jsx       # Auto-scaling radial gauges with dynamic headroom
 │   │   │   ├── RedisCacheWidget.jsx   # Live Redis hit ratio, memory & 1-click purge
 │   │   │   ├── FCMMobileAlerts.jsx    # Real-time mobile phone push notification management

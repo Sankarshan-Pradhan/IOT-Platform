@@ -2468,6 +2468,230 @@ func TestAlarmAcknowledgedNotDuplicated(t *testing.T) {
 	}
 }
 
+func registerTestOperator(t *testing.T, api *APIHandler, username, email, password string) (string, models.User) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{
+		"name":     username,
+		"mobile":   "+15550101",
+		"email":    email,
+		"username": username,
+		"password": password,
+	})
+	req := httptest.NewRequest("POST", "/api/v1/auth/register", bytes.NewBuffer(body))
+	rec := httptest.NewRecorder()
+	api.Register(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("failed registering %s: HTTP %d: %s", username, rec.Code, rec.Body.String())
+	}
+	var res models.LoginResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("invalid register response: %v", err)
+	}
+	return res.Token, res.User
+}
 
+func TestRevealDeviceTokenAndTenantIsolation(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
 
+	aliceJWT, _ := registerTestOperator(t, api, "alice_tok", "alice_tok@example.com", "pass123")
+	bobJWT, _ := registerTestOperator(t, api, "bob_tok", "bob_tok@example.com", "pass123")
+	adminJWT, _, err := api.GenerateJWT(models.User{
+		ID:       "usr-admin-system-001",
+		Username: api.AdminUsername,
+		Role:     "admin",
+	}, "", time.Hour)
+	if err != nil {
+		t.Fatalf("failed generating admin JWT: %v", err)
+	}
+
+	tenantPayload, _ := json.Marshal(map[string]string{"name": "Alice Token Lab", "slug": "alice-tok-lab"})
+	tReq := httptest.NewRequest("POST", "/api/v1/tenants", bytes.NewBuffer(tenantPayload))
+	tReq.Header.Set("Authorization", "Bearer "+aliceJWT)
+	tRec := httptest.NewRecorder()
+	api.CreateTenant(tRec, tReq)
+	if tRec.Code != http.StatusCreated {
+		t.Fatalf("failed creating tenant: HTTP %d: %s", tRec.Code, tRec.Body.String())
+	}
+	var tRes struct {
+		Tenant models.Tenant `json:"tenant"`
+	}
+	_ = json.Unmarshal(tRec.Body.Bytes(), &tRes)
+	tAlice := tRes.Tenant
+
+	devID := "esp32-reveal-01"
+	devPayload, _ := json.Marshal(map[string]string{
+		"device_id": devID,
+		"tenant_id": tAlice.ID,
+		"name":      "Alice Reveal Node",
+	})
+	dReq := httptest.NewRequest("POST", "/api/v1/devices", bytes.NewBuffer(devPayload))
+	dReq.Header.Set("Authorization", "Bearer "+aliceJWT)
+	dRec := httptest.NewRecorder()
+	api.CreateDevice(dRec, dReq)
+	if dRec.Code != http.StatusCreated {
+		t.Fatalf("failed creating device: HTTP %d: %s", dRec.Code, dRec.Body.String())
+	}
+	var createdDev map[string]interface{}
+	_ = json.Unmarshal(dRec.Body.Bytes(), &createdDev)
+	rawTok, _ := createdDev["auth_token"].(string)
+	if rawTok == "" {
+		t.Fatalf("expected raw auth_token on CreateDevice")
+	}
+
+	// 1. Listing devices must still mask auth_token and never serialize AuthTokenEnc
+	listReq := httptest.NewRequest("GET", "/api/v1/devices?tenant_id="+tAlice.ID, nil)
+	listReq.Header.Set("Authorization", "Bearer "+aliceJWT)
+	listRec := httptest.NewRecorder()
+	api.GetDevices(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing devices, got %d", listRec.Code)
+	}
+	if strings.Contains(listRec.Body.String(), rawTok) {
+		t.Fatalf("GET /api/v1/devices must not leak raw token")
+	}
+
+	// 2. Unauthenticated reveal -> 401
+	unauthReq := httptest.NewRequest("GET", "/api/v1/devices/"+devID+"/token?tenant_id="+tAlice.ID, nil)
+	unauthReq.SetPathValue("id", devID)
+	unauthRec := httptest.NewRecorder()
+	api.RevealDeviceToken(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth, got %d", unauthRec.Code)
+	}
+
+	// 3. Different tenant user (Bob) -> 403
+	bobReq := httptest.NewRequest("GET", "/api/v1/devices/"+devID+"/token?tenant_id="+tAlice.ID, nil)
+	bobReq.SetPathValue("id", devID)
+	bobReq.Header.Set("Authorization", "Bearer "+bobJWT)
+	bobRec := httptest.NewRecorder()
+	api.RevealDeviceToken(bobRec, bobReq)
+	if bobRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-tenant reveal, got %d", bobRec.Code)
+	}
+
+	// 4. Owner (Alice) -> 200 with exact raw token
+	aliceReq := httptest.NewRequest("GET", "/api/v1/devices/"+devID+"/token?tenant_id="+tAlice.ID, nil)
+	aliceReq.SetPathValue("id", devID)
+	aliceReq.Header.Set("Authorization", "Bearer "+aliceJWT)
+	aliceRec := httptest.NewRecorder()
+	api.RevealDeviceToken(aliceRec, aliceReq)
+	if aliceRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for owner reveal, got %d: %s", aliceRec.Code, aliceRec.Body.String())
+	}
+	var revealRes map[string]string
+	if err := json.Unmarshal(aliceRec.Body.Bytes(), &revealRes); err != nil {
+		t.Fatalf("invalid reveal JSON: %v", err)
+	}
+	if revealRes["auth_token"] != rawTok {
+		t.Fatalf("expected revealed token %q, got %q", rawTok, revealRes["auth_token"])
+	}
+	if revealRes["mqtt_username"] != tAlice.ID+":"+devID {
+		t.Fatalf("expected mqtt_username %q, got %q", tAlice.ID+":"+devID, revealRes["mqtt_username"])
+	}
+
+	// 5. Admin -> 200
+	adminReq := httptest.NewRequest("GET", "/api/v1/devices/"+devID+"/token?tenant_id="+tAlice.ID, nil)
+	adminReq.SetPathValue("id", devID)
+	adminReq.Header.Set("Authorization", "Bearer "+adminJWT)
+	adminRec := httptest.NewRecorder()
+	api.RevealDeviceToken(adminRec, adminReq)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin reveal, got %d", adminRec.Code)
+	}
+
+	// 6. Rotating token updates revealed token
+	rotReq := httptest.NewRequest("POST", "/api/v1/devices/"+devID+"/token?tenant_id="+tAlice.ID, nil)
+	rotReq.SetPathValue("id", devID)
+	rotReq.Header.Set("Authorization", "Bearer "+aliceJWT)
+	rotRec := httptest.NewRecorder()
+	api.RegenerateDeviceToken(rotRec, rotReq)
+	if rotRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 rotating token, got %d", rotRec.Code)
+	}
+	var rotRes map[string]string
+	_ = json.Unmarshal(rotRec.Body.Bytes(), &rotRes)
+	newTok := rotRes["auth_token"]
+	if newTok == "" || newTok == rawTok {
+		t.Fatalf("expected distinct new token on rotate, got %q", newTok)
+	}
+
+	afterRotReq := httptest.NewRequest("GET", "/api/v1/devices/"+devID+"/token?tenant_id="+tAlice.ID, nil)
+	afterRotReq.SetPathValue("id", devID)
+	afterRotReq.Header.Set("Authorization", "Bearer "+aliceJWT)
+	afterRotRec := httptest.NewRecorder()
+	api.RevealDeviceToken(afterRotRec, afterRotReq)
+	var afterRotRes map[string]string
+	_ = json.Unmarshal(afterRotRec.Body.Bytes(), &afterRotRes)
+	if afterRotRes["auth_token"] != newTok {
+		t.Fatalf("expected revealed token %q after rotation, got %q", newTok, afterRotRes["auth_token"])
+	}
+
+	// 7. Legacy device without AuthTokenEnc -> 404
+	api.mu.Lock()
+	k := deviceKey(tAlice.ID, devID)
+	d := api.memDevices[k]
+	d.AuthTokenEnc = ""
+	api.memDevices[k] = d
+	api.mu.Unlock()
+
+	legacyReq := httptest.NewRequest("GET", "/api/v1/devices/"+devID+"/token?tenant_id="+tAlice.ID, nil)
+	legacyReq.SetPathValue("id", devID)
+	legacyReq.Header.Set("Authorization", "Bearer "+aliceJWT)
+	legacyRec := httptest.NewRecorder()
+	api.RevealDeviceToken(legacyRec, legacyReq)
+	if legacyRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for legacy device without encrypted token, got %d", legacyRec.Code)
+	}
+}
+
+func TestAdminGetUsersListsAllRegisteredUsers(t *testing.T) {
+	api := NewAPIHandler(nil, "test_secret_key")
+
+	userJWT, _ := registerTestOperator(t, api, "op_one", "op_one@example.com", "pass123")
+	_, _ = registerTestOperator(t, api, "op_two", "op_two@example.com", "pass123")
+
+	// Regular user cannot list all users
+	userReq := httptest.NewRequest("GET", "/api/v1/users", nil)
+	userReq.Header.Set("Authorization", "Bearer "+userJWT)
+	userRec := httptest.NewRecorder()
+	api.GetUsers(userRec, userReq)
+	if userRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin GetUsers, got %d", userRec.Code)
+	}
+
+	// Admin logs in with admin credentials and receives all registered users
+	loginBody := fmt.Sprintf(`{"username": %q, "password": %q}`, api.AdminUsername, api.AdminPassword)
+	loginReq := httptest.NewRequest("POST", "/api/v1/auth/login", strings.NewReader(loginBody))
+	loginRec := httptest.NewRecorder()
+	api.Login(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on admin login, got %d: %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginRes models.LoginResponse
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginRes); err != nil {
+		t.Fatalf("failed parsing login response: %v", err)
+	}
+
+	adminReq := httptest.NewRequest("GET", "/api/v1/users", nil)
+	adminReq.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	adminRec := httptest.NewRecorder()
+	api.GetUsers(adminRec, adminReq)
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin GetUsers, got %d: %s", adminRec.Code, adminRec.Body.String())
+	}
+	var res struct {
+		Count int           `json:"count"`
+		Users []models.User `json:"users"`
+	}
+	if err := json.Unmarshal(adminRec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("failed decoding GetUsers JSON: %v", err)
+	}
+	found := map[string]bool{}
+	for _, u := range res.Users {
+		found[u.Username] = true
+	}
+	if !found["admin"] || !found["op_one"] || !found["op_two"] {
+		t.Fatalf("expected admin, op_one, op_two in GetUsers result, got %+v", found)
+	}
+}
 

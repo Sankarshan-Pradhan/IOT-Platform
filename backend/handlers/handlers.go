@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -367,8 +369,12 @@ func (h *APIHandler) ensureSchemaMigrations() {
 	if h.DB == nil {
 		return
 	}
-	_, _ = h.DB.Exec(`
-		CREATE TABLE IF NOT EXISTS users (
+
+	// Optional extension (PG 13+ provides gen_random_uuid() natively even without pgcrypto)
+	_, _ = h.DB.Exec(`CREATE EXTENSION IF NOT EXISTS "pgcrypto";`)
+
+	migrations := []string{
+		`CREATE TABLE IF NOT EXISTS users (
 			id VARCHAR(64) PRIMARY KEY,
 			username VARCHAR(64) UNIQUE NOT NULL,
 			name VARCHAR(128) NOT NULL,
@@ -380,31 +386,64 @@ func (h *APIHandler) ensureSchemaMigrations() {
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
 		CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
-		CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+		CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);`,
 
-		CREATE TABLE IF NOT EXISTS device_commands (
-			id VARCHAR(64) PRIMARY KEY,
-			device_id VARCHAR(64) NOT NULL,
-			tenant_id VARCHAR(64),
-			action VARCHAR(64) NOT NULL,
-			payload JSONB,
-			status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
-			response TEXT,
-			sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-			ack_at TIMESTAMPTZ
+		`CREATE TABLE IF NOT EXISTS tenants (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			name VARCHAR(255) NOT NULL,
+			slug VARCHAR(100) NOT NULL UNIQUE,
+			description TEXT,
+			owner_id VARCHAR(64),
+			owner_name VARCHAR(128),
+			owner_email VARCHAR(128),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
-		CREATE INDEX IF NOT EXISTS idx_commands_device ON device_commands(device_id, sent_at DESC);
-
 		ALTER TABLE tenants ADD COLUMN IF NOT EXISTS owner_id VARCHAR(64);
 		ALTER TABLE tenants ADD COLUMN IF NOT EXISTS owner_name VARCHAR(128);
 		ALTER TABLE tenants ADD COLUMN IF NOT EXISTS owner_email VARCHAR(128);
+		CREATE INDEX IF NOT EXISTS idx_tenants_owner_id ON tenants(owner_id);`,
 
+		`CREATE TABLE IF NOT EXISTS channels (
+			id VARCHAR(100) PRIMARY KEY,
+			tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+			name VARCHAR(255) NOT NULL,
+			group_name VARCHAR(100) NOT NULL DEFAULT 'General',
+			topic VARCHAR(255) NOT NULL,
+			description TEXT,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_channels_tenant_id ON channels(tenant_id);`,
+
+		`CREATE TABLE IF NOT EXISTS devices (
+			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+			tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+			channel_id VARCHAR(100) REFERENCES channels(id) ON DELETE SET NULL,
+			device_id VARCHAR(100) NOT NULL,
+			name VARCHAR(255) NOT NULL,
+			device_type VARCHAR(100) DEFAULT 'generic',
+			status VARCHAR(50) NOT NULL DEFAULT 'offline',
+			auth_token VARCHAR(128),
+			auth_token_hash VARCHAR(128),
+			auth_token_enc TEXT,
+			firmware_version VARCHAR(64) DEFAULT 'v1.0.0',
+			metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			CONSTRAINT uq_tenant_device_id UNIQUE (tenant_id, device_id)
+		);
+		ALTER TABLE devices ADD COLUMN IF NOT EXISTS channel_id VARCHAR(100) REFERENCES channels(id) ON DELETE SET NULL;
 		ALTER TABLE devices ADD COLUMN IF NOT EXISTS auth_token VARCHAR(128);
 		ALTER TABLE devices ADD COLUMN IF NOT EXISTS auth_token_hash VARCHAR(128);
+		ALTER TABLE devices ADD COLUMN IF NOT EXISTS auth_token_enc TEXT;
 		ALTER TABLE devices ADD COLUMN IF NOT EXISTS firmware_version VARCHAR(64) DEFAULT 'v1.0.0';
-		CREATE INDEX IF NOT EXISTS idx_devices_auth_token_hash ON devices(auth_token_hash);
+		CREATE INDEX IF NOT EXISTS idx_devices_tenant_id ON devices(tenant_id);
+		CREATE INDEX IF NOT EXISTS idx_devices_channel_id ON devices(channel_id);
+		CREATE INDEX IF NOT EXISTS idx_devices_status ON devices(status);
+		CREATE INDEX IF NOT EXISTS idx_devices_auth_token_hash ON devices(auth_token_hash);`,
 
-		CREATE TABLE IF NOT EXISTS provisioning_tokens (
+		`CREATE TABLE IF NOT EXISTS provisioning_tokens (
 			id VARCHAR(64) PRIMARY KEY,
 			token_hash VARCHAR(128) NOT NULL UNIQUE,
 			token_prefix VARCHAR(32) NOT NULL,
@@ -419,11 +458,105 @@ func (h *APIHandler) ensureSchemaMigrations() {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
 		CREATE INDEX IF NOT EXISTS idx_provisioning_tokens_tenant ON provisioning_tokens(tenant_id);
-		CREATE INDEX IF NOT EXISTS idx_provisioning_tokens_hash ON provisioning_tokens(token_hash);
+		CREATE INDEX IF NOT EXISTS idx_provisioning_tokens_hash ON provisioning_tokens(token_hash);`,
 
-		CREATE INDEX IF NOT EXISTS idx_telemetry_time_created ON telemetry (time DESC, created_at DESC);
+		`CREATE TABLE IF NOT EXISTS telemetry (
+			time TIMESTAMPTZ NOT NULL,
+			tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+			device_id VARCHAR(100) NOT NULL,
+			payload JSONB NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_telemetry_tenant_device_time ON telemetry (tenant_id, device_id, time DESC);
+		CREATE INDEX IF NOT EXISTS idx_telemetry_payload ON telemetry USING GIN (payload);
+		CREATE INDEX IF NOT EXISTS idx_telemetry_time_created ON telemetry (time DESC, created_at DESC);`,
 
-		CREATE TABLE IF NOT EXISTS notification_channels (
+		`CREATE TABLE IF NOT EXISTS latest_telemetry (
+			tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+			device_id VARCHAR(100) NOT NULL,
+			time TIMESTAMPTZ NOT NULL,
+			payload JSONB NOT NULL,
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (tenant_id, device_id)
+		);
+		CREATE INDEX IF NOT EXISTS idx_latest_telemetry_time ON latest_telemetry(time DESC);`,
+
+		`CREATE OR REPLACE FUNCTION update_latest_telemetry_trigger()
+		RETURNS TRIGGER AS $$
+		BEGIN
+			INSERT INTO latest_telemetry (tenant_id, device_id, time, payload, updated_at)
+			VALUES (NEW.tenant_id, NEW.device_id, NEW.time, NEW.payload, NOW())
+			ON CONFLICT (tenant_id, device_id)
+			DO UPDATE SET
+				time = CASE
+					WHEN EXCLUDED.time >= latest_telemetry.time THEN EXCLUDED.time
+					ELSE latest_telemetry.time
+				END,
+				payload = CASE
+					WHEN EXCLUDED.time >= latest_telemetry.time THEN EXCLUDED.payload
+					ELSE latest_telemetry.payload
+				END,
+				updated_at = NOW();
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql;
+		DO $$
+		BEGIN
+			IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_update_latest_telemetry') THEN
+				CREATE TRIGGER trg_update_latest_telemetry
+				AFTER INSERT ON telemetry
+				FOR EACH ROW
+				EXECUTE FUNCTION update_latest_telemetry_trigger();
+			END IF;
+		END $$;`,
+
+		`CREATE TABLE IF NOT EXISTS rules (
+			id VARCHAR(100) PRIMARY KEY,
+			tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+			name VARCHAR(255) NOT NULL,
+			description TEXT,
+			device_id VARCHAR(100),
+			field VARCHAR(100) NOT NULL,
+			operator VARCHAR(10) NOT NULL,
+			threshold DOUBLE PRECISION NOT NULL,
+			severity VARCHAR(50) NOT NULL DEFAULT 'CRITICAL',
+			enabled BOOLEAN NOT NULL DEFAULT TRUE,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_rules_tenant_id ON rules(tenant_id);`,
+
+		`CREATE TABLE IF NOT EXISTS alarms (
+			id VARCHAR(100) PRIMARY KEY,
+			tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+			rule_id VARCHAR(100) REFERENCES rules(id) ON DELETE SET NULL,
+			device_id VARCHAR(100) NOT NULL,
+			rule_name VARCHAR(255) NOT NULL,
+			severity VARCHAR(50) NOT NULL DEFAULT 'CRITICAL',
+			status VARCHAR(50) NOT NULL DEFAULT 'OPEN',
+			trigger_value DOUBLE PRECISION NOT NULL,
+			threshold DOUBLE PRECISION NOT NULL,
+			message TEXT NOT NULL,
+			triggered_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			resolved_at TIMESTAMPTZ
+		);
+		CREATE INDEX IF NOT EXISTS idx_alarms_tenant_status ON alarms(tenant_id, status);
+		CREATE INDEX IF NOT EXISTS idx_alarms_triggered_at ON alarms(triggered_at DESC);`,
+
+		`CREATE TABLE IF NOT EXISTS device_commands (
+			id VARCHAR(64) PRIMARY KEY,
+			device_id VARCHAR(64) NOT NULL,
+			tenant_id VARCHAR(64),
+			action VARCHAR(64) NOT NULL,
+			payload JSONB,
+			status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+			response TEXT,
+			sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			ack_at TIMESTAMPTZ
+		);
+		CREATE INDEX IF NOT EXISTS idx_commands_device ON device_commands(device_id, sent_at DESC);`,
+
+		`CREATE TABLE IF NOT EXISTS notification_channels (
 			id VARCHAR(64) PRIMARY KEY,
 			tenant_id VARCHAR(64) NOT NULL,
 			name VARCHAR(255) NOT NULL,
@@ -434,9 +567,9 @@ func (h *APIHandler) ensureSchemaMigrations() {
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
-		CREATE INDEX IF NOT EXISTS idx_notification_channels_tenant ON notification_channels(tenant_id);
+		CREATE INDEX IF NOT EXISTS idx_notification_channels_tenant ON notification_channels(tenant_id);`,
 
-		CREATE TABLE IF NOT EXISTS firmware_packages (
+		`CREATE TABLE IF NOT EXISTS firmware_packages (
 			id VARCHAR(64) PRIMARY KEY,
 			tenant_id VARCHAR(64),
 			version VARCHAR(64) NOT NULL,
@@ -449,9 +582,9 @@ func (h *APIHandler) ensureSchemaMigrations() {
 		);
 		ALTER TABLE firmware_packages ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(64);
 		CREATE INDEX IF NOT EXISTS idx_firmware_version ON firmware_packages(version);
-		CREATE INDEX IF NOT EXISTS idx_firmware_tenant ON firmware_packages(tenant_id);
+		CREATE INDEX IF NOT EXISTS idx_firmware_tenant ON firmware_packages(tenant_id);`,
 
-		CREATE TABLE IF NOT EXISTS fcm_tokens (
+		`CREATE TABLE IF NOT EXISTS fcm_tokens (
 			id VARCHAR(64) PRIMARY KEY,
 			user_id VARCHAR(64) NOT NULL,
 			tenant_id VARCHAR(64),
@@ -463,18 +596,52 @@ func (h *APIHandler) ensureSchemaMigrations() {
 			last_used_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
 		CREATE INDEX IF NOT EXISTS idx_fcm_tokens_user ON fcm_tokens(user_id);
-		CREATE INDEX IF NOT EXISTS idx_fcm_tokens_tenant ON fcm_tokens(tenant_id);
-	`)
+		CREATE INDEX IF NOT EXISTS idx_fcm_tokens_tenant ON fcm_tokens(tenant_id);`,
+	}
+
+	for _, stmt := range migrations {
+		if _, err := h.DB.Exec(stmt); err != nil {
+			log.Printf("[DB] Migration notice: %v", err)
+		}
+	}
 
 	adminHash, _ := bcrypt.GenerateFromPassword([]byte(h.AdminPassword), bcrypt.DefaultCost)
-	_, _ = h.DB.Exec(`
+	if _, err := h.DB.Exec(`
 		INSERT INTO users (id, username, name, email, mobile, password_hash, role)
 		VALUES ('usr-admin-system-001', $1, 'System Administrator', 'admin@iot-platform.local', '+1-555-0100', $2, 'admin')
 		ON CONFLICT (username) DO UPDATE SET password_hash = EXCLUDED.password_hash, role = 'admin';
+	`, h.AdminUsername, string(adminHash)); err != nil {
+		log.Printf("[DB] Seed admin user notice: %v", err)
+	}
+
+	if _, err := h.DB.Exec(`
+		INSERT INTO tenants (id, name, slug, description, owner_id, owner_name, owner_email)
+		VALUES (
+			'a0000000-0000-0000-0000-000000000001',
+			'Default Organization',
+			'default-org',
+			'Default multi-tenant workspace with PostgreSQL/TimescaleDB isolation.',
+			'usr-admin-system-001',
+			'System Administrator',
+			'admin@iot-platform.local'
+		)
+		ON CONFLICT (slug) DO NOTHING;
 
 		UPDATE tenants SET owner_id = 'usr-admin-system-001', owner_name = 'System Administrator', owner_email = 'admin@iot-platform.local'
 		WHERE id = 'a0000000-0000-0000-0000-000000000001' AND (owner_id IS NULL OR owner_id = '');
-	`, h.AdminUsername, string(adminHash))
+
+		INSERT INTO channels (id, tenant_id, name, group_name, topic, description)
+		VALUES
+		('chan-dht22-alpha', 'a0000000-0000-0000-0000-000000000001', 'Laboratory Environmental Sensors', 'Environmental Monitoring', 'devices/+/telemetry', 'DHT22 sensors streaming temperature and humidity every 5s.'),
+		('chan-hvac-zone1', 'a0000000-0000-0000-0000-000000000001', 'Server Room HVAC Control', 'Server Room HVAC', 'channels/chan-hvac-zone1/telemetry', 'Critical cooling and humidity threshold telemetry.')
+		ON CONFLICT (id) DO NOTHING;
+
+		INSERT INTO rules (id, tenant_id, name, description, field, operator, threshold, severity, enabled)
+		VALUES ('rule-temp-overheat', 'a0000000-0000-0000-0000-000000000001', 'High Temperature Overheat Guardrail', 'Triggers an OPEN alarm when ambient temperature exceeds 35.0°C safety threshold.', 'temperature_c', '>', 35.0, 'CRITICAL', TRUE)
+		ON CONFLICT (id) DO NOTHING;
+	`); err != nil {
+		log.Printf("[DB] Seed default workspace notice: %v", err)
+	}
 }
 
 func (h *APIHandler) SetDB(db *sql.DB) {
@@ -743,6 +910,64 @@ func maskDeviceToken(token string) string {
 	return t[:8] + "••••" + t[len(t)-4:]
 }
 
+func (h *APIHandler) tokenCipherKey() []byte {
+	secret := strings.TrimSpace(h.JWTSecret)
+	if secret == "" {
+		secret = "iot_jwt_super_secret_key_2026"
+	}
+	sum := sha256.Sum256([]byte("device-token-enc:" + secret))
+	return sum[:]
+}
+
+func (h *APIHandler) encryptDeviceToken(rawToken string) string {
+	t := strings.TrimSpace(rawToken)
+	if t == "" {
+		return ""
+	}
+	block, err := aes.NewCipher(h.tokenCipherKey())
+	if err != nil {
+		return ""
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return ""
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return ""
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(t), nil)
+	return base64.StdEncoding.EncodeToString(sealed)
+}
+
+func (h *APIHandler) decryptDeviceToken(enc string) (string, error) {
+	enc = strings.TrimSpace(enc)
+	if enc == "" {
+		return "", fmt.Errorf("empty encrypted token")
+	}
+	data, err := base64.StdEncoding.DecodeString(enc)
+	if err != nil {
+		return "", err
+	}
+	block, err := aes.NewCipher(h.tokenCipherKey())
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonceSize := gcm.NonceSize()
+	if len(data) < nonceSize {
+		return "", fmt.Errorf("corrupted encrypted token")
+	}
+	plain, err := gcm.Open(nil, data[:nonceSize], data[nonceSize:], nil)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
 func sanitizeDeviceID(raw string) string {
 	raw = strings.ToLower(strings.TrimSpace(raw))
 	var b strings.Builder
@@ -797,7 +1022,7 @@ func (h *APIHandler) resolveDeviceForTenant(tenantID, identifier string) (*model
 		if tenantID != "" {
 			query := `
 				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
-				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''), COALESCE(firmware_version, 'v1.0.0'),
 				       metadata, created_at, updated_at
 				FROM devices
 				WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2)
@@ -807,7 +1032,7 @@ func (h *APIHandler) resolveDeviceForTenant(tenantID, identifier string) (*model
 		} else {
 			query := `
 				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
-				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''), COALESCE(firmware_version, 'v1.0.0'),
 				       metadata, created_at, updated_at
 				FROM devices
 				WHERE id::text = $1 OR device_id = $1
@@ -820,7 +1045,7 @@ func (h *APIHandler) resolveDeviceForTenant(tenantID, identifier string) (*model
 		var metadataBytes []byte
 		err := row.Scan(
 			&d.ID, &d.TenantID, &d.ChannelID, &d.DeviceID, &d.Name, &d.DeviceType, &d.Status,
-			&d.AuthToken, &d.AuthTokenHash, &d.FirmwareVersion,
+			&d.AuthToken, &d.AuthTokenHash, &d.AuthTokenEnc, &d.FirmwareVersion,
 			&metadataBytes, &d.CreatedAt, &d.UpdatedAt,
 		)
 		if err == nil {
@@ -1530,6 +1755,7 @@ func (h *APIHandler) CreateDevice(w http.ResponseWriter, r *http.Request) {
 		rawAuthToken = fmt.Sprintf("dev_tok_%x", tokenBytes)
 	}
 	d.AuthTokenHash = hashDeviceToken(rawAuthToken)
+	d.AuthTokenEnc = h.encryptDeviceToken(rawAuthToken)
 	maskedToken := maskDeviceToken(rawAuthToken)
 	d.AuthToken = maskedToken
 	if len(d.Metadata) == 0 {
@@ -1540,12 +1766,12 @@ func (h *APIHandler) CreateDevice(w http.ResponseWriter, r *http.Request) {
 	d.CreatedAt = now
 	d.UpdatedAt = now
 
-	// Save to DB (store masked hint + cryptographic hash; raw token returned once below)
+	// Save to DB (store masked hint, SHA-256 hash, and encrypted token; raw token returned once below and via owner-only reveal)
 	if h.isDBReady() {
 		if d.ChannelID != "" {
 			query := `
-				INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, auth_token_hash, firmware_version, metadata, created_at, updated_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+				INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, auth_token_hash, auth_token_enc, firmware_version, metadata, created_at, updated_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 				ON CONFLICT (tenant_id, device_id) DO UPDATE SET
 					name = EXCLUDED.name,
 					device_type = EXCLUDED.device_type,
@@ -1553,37 +1779,40 @@ func (h *APIHandler) CreateDevice(w http.ResponseWriter, r *http.Request) {
 					status = EXCLUDED.status,
 					auth_token = EXCLUDED.auth_token,
 					auth_token_hash = EXCLUDED.auth_token_hash,
+					auth_token_enc = EXCLUDED.auth_token_enc,
 					updated_at = NOW();
 			`
-			_, err := h.DB.Exec(query, d.TenantID, d.ChannelID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.FirmwareVersion, string(d.Metadata), now, now)
+			_, err := h.DB.Exec(query, d.TenantID, d.ChannelID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.AuthTokenEnc, d.FirmwareVersion, string(d.Metadata), now, now)
 			if err != nil {
 				log.Printf("[DB] Error inserting device with channel: %v, attempting fallback without channel", err)
 				fallbackQuery := `
-					INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash, firmware_version, metadata, created_at, updated_at)
-					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+					INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash, auth_token_enc, firmware_version, metadata, created_at, updated_at)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 					ON CONFLICT (tenant_id, device_id) DO UPDATE SET
 						name = EXCLUDED.name,
 						device_type = EXCLUDED.device_type,
 						status = EXCLUDED.status,
 						auth_token = EXCLUDED.auth_token,
 						auth_token_hash = EXCLUDED.auth_token_hash,
+						auth_token_enc = EXCLUDED.auth_token_enc,
 						updated_at = NOW();
 				`
-				_, _ = h.DB.Exec(fallbackQuery, d.TenantID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.FirmwareVersion, string(d.Metadata), now, now)
+				_, _ = h.DB.Exec(fallbackQuery, d.TenantID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.AuthTokenEnc, d.FirmwareVersion, string(d.Metadata), now, now)
 			}
 		} else {
 			query := `
-				INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash, firmware_version, metadata, created_at, updated_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+				INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash, auth_token_enc, firmware_version, metadata, created_at, updated_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 				ON CONFLICT (tenant_id, device_id) DO UPDATE SET
 					name = EXCLUDED.name,
 					device_type = EXCLUDED.device_type,
 					status = EXCLUDED.status,
 					auth_token = EXCLUDED.auth_token,
 					auth_token_hash = EXCLUDED.auth_token_hash,
+					auth_token_enc = EXCLUDED.auth_token_enc,
 					updated_at = NOW();
 			`
-			_, _ = h.DB.Exec(query, d.TenantID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.FirmwareVersion, string(d.Metadata), now, now)
+			_, _ = h.DB.Exec(query, d.TenantID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.AuthTokenEnc, d.FirmwareVersion, string(d.Metadata), now, now)
 		}
 	}
 
@@ -1717,11 +1946,11 @@ func (h *APIHandler) UpdateDevice(w http.ResponseWriter, r *http.Request) {
 			var d models.Device
 			var metadataBytes []byte
 			query := `SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status, 
-			                 COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(firmware_version, 'v1.0.0'), metadata, created_at, updated_at
+			                 COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''), COALESCE(firmware_version, 'v1.0.0'), metadata, created_at, updated_at
 			          FROM devices WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2) LIMIT 1;`
 			err = h.DB.QueryRow(query, dev.TenantID, dev.DeviceID).Scan(
 				&d.ID, &d.TenantID, &d.ChannelID, &d.DeviceID, &d.Name, &d.DeviceType, &d.Status,
-				&d.AuthToken, &d.AuthTokenHash, &d.FirmwareVersion, &metadataBytes, &d.CreatedAt, &d.UpdatedAt,
+				&d.AuthToken, &d.AuthTokenHash, &d.AuthTokenEnc, &d.FirmwareVersion, &metadataBytes, &d.CreatedAt, &d.UpdatedAt,
 			)
 			if err == nil {
 				d.Metadata = json.RawMessage(metadataBytes)
@@ -2343,6 +2572,7 @@ func (h *APIHandler) RegenerateDeviceToken(w http.ResponseWriter, r *http.Reques
 
 	newToken := generateSecureToken(dev.DeviceID)
 	tokenHash := hashDeviceToken(newToken)
+	tokenEnc := h.encryptDeviceToken(newToken)
 	masked := maskDeviceToken(newToken)
 
 	h.mu.Lock()
@@ -2350,29 +2580,74 @@ func (h *APIHandler) RegenerateDeviceToken(w http.ResponseWriter, r *http.Reques
 	if d, exists := h.memDevices[k]; exists {
 		d.AuthToken = masked
 		d.AuthTokenHash = tokenHash
+		d.AuthTokenEnc = tokenEnc
 		d.UpdatedAt = time.Now().UTC()
 		h.memDevices[k] = d
 	} else {
 		devCopy := *dev
 		devCopy.AuthToken = masked
 		devCopy.AuthTokenHash = tokenHash
+		devCopy.AuthTokenEnc = tokenEnc
 		devCopy.UpdatedAt = time.Now().UTC()
 		h.memDevices[k] = devCopy
 	}
 	h.mu.Unlock()
 
 	if h.isDBReady() {
-		_, _ = h.DB.Exec("UPDATE devices SET auth_token = $1, auth_token_hash = $2, updated_at = NOW() WHERE tenant_id::text = $3 AND (device_id = $4 OR id::text = $4)", masked, tokenHash, dev.TenantID, dev.DeviceID)
+		_, _ = h.DB.Exec("UPDATE devices SET auth_token = $1, auth_token_hash = $2, auth_token_enc = $3, updated_at = NOW() WHERE tenant_id::text = $4 AND (device_id = $5 OR id::text = $5)", masked, tokenHash, tokenEnc, dev.TenantID, dev.DeviceID)
 	}
 
 	h.syncDeviceMQTTCredentials(dev.TenantID, dev.DeviceID, newToken)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":     "success",
-		"tenant_id":  dev.TenantID,
-		"device_id":  dev.DeviceID,
-		"auth_token": newToken,
-		"message":    "Device security token regenerated successfully",
+		"status":        "success",
+		"tenant_id":     dev.TenantID,
+		"device_id":     dev.DeviceID,
+		"auth_token":    newToken,
+		"mqtt_username": fmt.Sprintf("%s:%s", dev.TenantID, dev.DeviceID),
+		"message":       "Device security token regenerated successfully",
+	})
+}
+
+// RevealDeviceToken handles GET /api/v1/devices/{id}/token
+// Returns the decrypted per-device auth token only to an authenticated workspace owner or administrator.
+func (h *APIHandler) RevealDeviceToken(w http.ResponseWriter, r *http.Request) {
+	caller := h.getCaller(r)
+	if caller == nil {
+		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
+		return
+	}
+
+	id := r.PathValue("id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "Device ID is required in URL path")
+		return
+	}
+
+	tenantHint := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
+	dev, code, msg := h.resolveDeviceForCaller(caller, tenantHint, id)
+	if code != http.StatusOK {
+		writeError(w, code, msg)
+		return
+	}
+
+	if strings.TrimSpace(dev.AuthTokenEnc) == "" {
+		writeError(w, http.StatusNotFound, "Auth token was created before reveal support and only its hash is stored. Click Rotate to generate a viewable token.")
+		return
+	}
+
+	rawToken, err := h.decryptDeviceToken(dev.AuthTokenEnc)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Could not decrypt stored auth token. Click Rotate to generate a new token.")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":        "success",
+		"tenant_id":     dev.TenantID,
+		"device_id":     dev.DeviceID,
+		"auth_token":    rawToken,
+		"mqtt_username": fmt.Sprintf("%s:%s", dev.TenantID, dev.DeviceID),
 	})
 }
 
@@ -2431,7 +2706,7 @@ func (h *APIHandler) authenticateDeviceRequest(r *http.Request, tenantHint, devi
 		if tenantHint != "" {
 			row = h.DB.QueryRow(`
 				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
-				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''), COALESCE(firmware_version, 'v1.0.0'),
 				       metadata, created_at, updated_at
 				FROM devices
 				WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2)
@@ -2440,7 +2715,7 @@ func (h *APIHandler) authenticateDeviceRequest(r *http.Request, tenantHint, devi
 		} else {
 			row = h.DB.QueryRow(`
 				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
-				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''), COALESCE(firmware_version, 'v1.0.0'),
 				       metadata, created_at, updated_at
 				FROM devices
 				WHERE auth_token_hash = $1 AND (id::text = $2 OR device_id = $2)
@@ -2452,7 +2727,7 @@ func (h *APIHandler) authenticateDeviceRequest(r *http.Request, tenantHint, devi
 		var metadataBytes []byte
 		if err := row.Scan(
 			&d.ID, &d.TenantID, &d.ChannelID, &d.DeviceID, &d.Name, &d.DeviceType, &d.Status,
-			&d.AuthToken, &d.AuthTokenHash, &d.FirmwareVersion,
+			&d.AuthToken, &d.AuthTokenHash, &d.AuthTokenEnc, &d.FirmwareVersion,
 			&metadataBytes, &d.CreatedAt, &d.UpdatedAt,
 		); err == nil {
 			d.Metadata = json.RawMessage(metadataBytes)
@@ -2614,6 +2889,7 @@ func (h *APIHandler) processTelemetryWithDevice(tenantID, channelID, deviceID st
 				Status:          "online",
 				AuthToken:       maskDeviceToken(rawTok),
 				AuthTokenHash:   hashDeviceToken(rawTok),
+				AuthTokenEnc:    h.encryptDeviceToken(rawTok),
 				FirmwareVersion: fwVer,
 				Metadata:        json.RawMessage(`{}`),
 				CreatedAt:       now,
@@ -2691,26 +2967,26 @@ func (h *APIHandler) processTelemetryWithDevice(tenantID, channelID, deviceID st
 		} else if h.isAutoProvisionEnabled() {
 			if channelID != "" {
 				regQuery := `
-					INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, auth_token_hash)
-					VALUES ($1, $2, $3, $3, 'ESP32', 'online', $4, $5)
+					INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, auth_token_hash, auth_token_enc)
+					VALUES ($1, $2, $3, $3, 'ESP32', 'online', $4, $5, $6)
 					ON CONFLICT (tenant_id, device_id) DO UPDATE SET status = 'online', channel_id = EXCLUDED.channel_id, updated_at = NOW();
 				`
-				_, err := h.DB.Exec(regQuery, tenantID, channelID, deviceID, existingDev.AuthToken, existingDev.AuthTokenHash)
+				_, err := h.DB.Exec(regQuery, tenantID, channelID, deviceID, existingDev.AuthToken, existingDev.AuthTokenHash, existingDev.AuthTokenEnc)
 				if err != nil {
 					regFallback := `
-						INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash)
-						VALUES ($1, $2, $2, 'ESP32', 'online', $3, $4)
+						INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash, auth_token_enc)
+						VALUES ($1, $2, $2, 'ESP32', 'online', $3, $4, $5)
 						ON CONFLICT (tenant_id, device_id) DO UPDATE SET status = 'online', updated_at = NOW();
 					`
-					_, _ = h.DB.Exec(regFallback, tenantID, deviceID, existingDev.AuthToken, existingDev.AuthTokenHash)
+					_, _ = h.DB.Exec(regFallback, tenantID, deviceID, existingDev.AuthToken, existingDev.AuthTokenHash, existingDev.AuthTokenEnc)
 				}
 			} else {
 				regQuery := `
-					INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash)
-					VALUES ($1, $2, $2, 'ESP32', 'online', $3, $4)
+					INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash, auth_token_enc)
+					VALUES ($1, $2, $2, 'ESP32', 'online', $3, $4, $5)
 					ON CONFLICT (tenant_id, device_id) DO UPDATE SET status = 'online', updated_at = NOW();
 				`
-				_, _ = h.DB.Exec(regQuery, tenantID, deviceID, existingDev.AuthToken, existingDev.AuthTokenHash)
+				_, _ = h.DB.Exec(regQuery, tenantID, deviceID, existingDev.AuthToken, existingDev.AuthTokenHash, existingDev.AuthTokenEnc)
 			}
 		}
 
@@ -3858,6 +4134,7 @@ func (h *APIHandler) ClaimDevice(w http.ResponseWriter, r *http.Request) {
 	_, _ = rand.Read(rawTokenBytes)
 	rawDeviceToken := fmt.Sprintf("dev_tok_%x", rawTokenBytes)
 	deviceTokenHash := hashDeviceToken(rawDeviceToken)
+	deviceTokenEnc := h.encryptDeviceToken(rawDeviceToken)
 	maskedDeviceToken := maskDeviceToken(rawDeviceToken)
 
 	metaBytes, _ := json.Marshal(map[string]interface{}{
@@ -3877,6 +4154,7 @@ func (h *APIHandler) ClaimDevice(w http.ResponseWriter, r *http.Request) {
 		Status:          "offline",
 		AuthToken:       maskedDeviceToken,
 		AuthTokenHash:   deviceTokenHash,
+		AuthTokenEnc:    deviceTokenEnc,
 		FirmwareVersion: firmwareVer,
 		Metadata:        metaBytes,
 		CreatedAt:       now,
@@ -3889,18 +4167,19 @@ func (h *APIHandler) ClaimDevice(w http.ResponseWriter, r *http.Request) {
 			chArg = dev.ChannelID
 		}
 		_, err := h.DB.Exec(`
-			INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, auth_token_hash, firmware_version, metadata, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, 'offline', $6, $7, $8, $9, $10, $11)
+			INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, auth_token_hash, auth_token_enc, firmware_version, metadata, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, 'offline', $6, $7, $8, $9, $10, $11, $12)
 			ON CONFLICT (tenant_id, device_id) DO UPDATE SET
 				channel_id = COALESCE(EXCLUDED.channel_id, devices.channel_id),
 				name = EXCLUDED.name,
 				device_type = EXCLUDED.device_type,
 				auth_token = EXCLUDED.auth_token,
 				auth_token_hash = EXCLUDED.auth_token_hash,
+				auth_token_enc = EXCLUDED.auth_token_enc,
 				firmware_version = EXCLUDED.firmware_version,
 				metadata = EXCLUDED.metadata,
 				updated_at = NOW();
-		`, dev.TenantID, chArg, dev.DeviceID, dev.Name, dev.DeviceType, maskedDeviceToken, deviceTokenHash, dev.FirmwareVersion, string(dev.Metadata), now, now)
+		`, dev.TenantID, chArg, dev.DeviceID, dev.Name, dev.DeviceType, maskedDeviceToken, deviceTokenHash, deviceTokenEnc, dev.FirmwareVersion, string(dev.Metadata), now, now)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed persisting claimed device: %v", err))
 			return
@@ -4499,6 +4778,28 @@ func (h *APIHandler) GetUsers(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		log.Printf("[DB] GetUsers join query failed (%v), attempting direct users query", err)
+
+		rows2, err2 := h.DB.Query(`
+			SELECT id, username, name, email, mobile, role, created_at, updated_at
+			FROM users
+			ORDER BY created_at ASC;
+		`)
+		if err2 == nil {
+			defer rows2.Close()
+			for rows2.Next() {
+				var u models.User
+				if err := rows2.Scan(&u.ID, &u.Username, &u.Name, &u.Email, &u.Mobile, &u.Role, &u.CreatedAt, &u.UpdatedAt); err == nil {
+					usersList = append(usersList, u)
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"count": len(usersList),
+				"users": usersList,
+			})
+			return
+		}
+		log.Printf("[DB] GetUsers direct query failed (%v), falling back to memory", err2)
 	}
 
 	h.mu.RLock()
@@ -4513,6 +4814,9 @@ func (h *APIHandler) GetUsers(w http.ResponseWriter, r *http.Request) {
 		u.WorkspacesCount = count
 		usersList = append(usersList, u)
 	}
+	sort.Slice(usersList, func(i, j int) bool {
+		return usersList[i].CreatedAt.Before(usersList[j].CreatedAt)
+	})
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"count": len(usersList),

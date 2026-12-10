@@ -74,16 +74,22 @@ export async function fetchMe() {
   }
 }
 
-export async function fetchUsers() {
+export async function fetchUsers({ throwOnError = false } = {}) {
   try {
     const res = await fetch(`${API_BASE_URL}/api/v1/users`, {
       headers: getAuthHeaders(),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `HTTP ${res.status}`);
+    }
     const data = await res.json();
     return data.users || [];
   } catch (err) {
     console.warn('[API] Could not fetch users list:', err);
+    if (throwOnError) {
+      throw err;
+    }
     return [];
   }
 }
@@ -575,6 +581,18 @@ export async function testNotificationChannel(targetUrl, type = 'webhook') {
 // ----------------------------------------------------------------------------
 // Device Provisioning & Over-the-Air (OTA) Updates
 // ----------------------------------------------------------------------------
+
+export async function revealDeviceToken(deviceId, tenantId = '') {
+  const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+  const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/token${query}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Failed to retrieve device token (HTTP ${res.status})`);
+  }
+  return await res.json();
+}
 
 export async function regenerateDeviceToken(deviceId, tenantId = '') {
   const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';

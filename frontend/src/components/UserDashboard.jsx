@@ -1109,6 +1109,11 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
               devices={devices}
               channels={channels}
               latestDataMap={latestDataMap}
+              activeTenantId={activeTenant?.id}
+              freshDeviceTokens={freshDeviceTokens}
+              onTokenRotated={(devId, newTok) =>
+                setFreshDeviceTokens((prev) => ({ ...prev, [devId]: newTok }))
+              }
               onOpenAddDevice={() => handleOpenAddDevice('', 'new')}
               onSelectDevice={(id) => setSelectedDeviceId(id)}
               onNavigateToDashboard={() => setActiveTab('dashboard')}

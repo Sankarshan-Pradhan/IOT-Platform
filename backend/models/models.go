@@ -42,6 +42,7 @@ type Device struct {
 	Status          string          `json:"status"`
 	AuthToken       string          `json:"auth_token,omitempty"`
 	AuthTokenHash   string          `json:"-"`
+	AuthTokenEnc    string          `json:"-"`
 	FirmwareVersion string          `json:"firmware_version,omitempty"`
 	Metadata        json.RawMessage `json:"metadata"`
 	CreatedAt       time.Time       `json:"created_at"`

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -25,11 +26,13 @@ import (
 )
 
 type Config struct {
+	DatabaseURL          string
 	DBHost               string
 	DBPort               string
 	DBUser               string
 	DBPassword           string
 	DBName               string
+	DBSSLMode            string
 	RedisHost            string
 	RedisPort            string
 	RedisPassword        string
@@ -93,11 +96,13 @@ func loadConfig() Config {
 	}
 
 	return Config{
+		DatabaseURL:          strings.TrimSpace(getEnv("DATABASE_URL", "")),
 		DBHost:               getEnv("POSTGRES_HOST", "localhost"),
 		DBPort:               getEnv("POSTGRES_PORT", "5433"),
 		DBUser:               getEnv("POSTGRES_USER", "iot_user"),
 		DBPassword:           getEnv("POSTGRES_PASSWORD", "iot_secure_password"),
 		DBName:               getEnv("POSTGRES_DB", "iot_platform"),
+		DBSSLMode:            strings.TrimSpace(os.Getenv("POSTGRES_SSLMODE")),
 		RedisHost:            getEnv("REDIS_HOST", "localhost"),
 		RedisPort:            getEnv("REDIS_PORT", "6379"),
 		RedisPassword:        getEnv("REDIS_PASSWORD", ""),
@@ -217,11 +222,36 @@ func corsAndSecurityMiddleware(allowedOrigins string, next http.Handler) http.Ha
 	})
 }
 
-func initDB(cfg Config) (*sql.DB, error) {
-	connStr := fmt.Sprintf(
-		"host=%s port=%s user=%s password=%s dbname=%s sslmode=disable connect_timeout=3",
-		cfg.DBHost, cfg.DBPort, cfg.DBUser, cfg.DBPassword, cfg.DBName,
+// buildPostgresDSN constructs the PostgreSQL connection string, honoring DATABASE_URL (e.g. Render/cloud Postgres)
+// when present and otherwise assembling a DSN from POSTGRES_* environment variables.
+func buildPostgresDSN(cfg Config) string {
+	if dbURL := strings.TrimSpace(cfg.DatabaseURL); dbURL != "" {
+		if u, err := url.Parse(dbURL); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+			q := u.Query()
+			if q.Get("connect_timeout") == "" {
+				q.Set("connect_timeout", "5")
+			}
+			if cfg.DBSSLMode != "" && q.Get("sslmode") == "" {
+				q.Set("sslmode", cfg.DBSSLMode)
+			}
+			u.RawQuery = q.Encode()
+			return u.String()
+		}
+		return dbURL
+	}
+
+	sslMode := strings.TrimSpace(cfg.DBSSLMode)
+	if sslMode == "" {
+		sslMode = "disable"
+	}
+	return fmt.Sprintf(
+		"host=%s port=%s user=%s password=%s dbname=%s sslmode=%s connect_timeout=5",
+		cfg.DBHost, cfg.DBPort, cfg.DBUser, cfg.DBPassword, cfg.DBName, sslMode,
 	)
+}
+
+func initDB(cfg Config) (*sql.DB, error) {
+	connStr := buildPostgresDSN(cfg)
 
 	db, err := sql.Open("postgres", connStr)
 	if err != nil {
@@ -308,26 +338,31 @@ func main() {
 		}
 	}()
 
+	var lastDBErr string
 	tryConnectDB := func() {
 		newDB, err := initDB(cfg)
 		if err == nil {
 			db = newDB
+			lastDBErr = ""
 			api.SetDB(newDB)
-			log.Println("[Success] Connected to TimescaleDB/PostgreSQL successfully.")
+			log.Println("[Success] Connected to PostgreSQL/TimescaleDB successfully.")
 			// Initial retention prune check upon connecting
 			go func() {
 				if pruned, err := api.PruneOldTelemetry(cfg.MaxTelemetryRecords); err == nil && pruned > 0 {
 					log.Printf("[RETENTION] Initial prune: removed %d old telemetry records exceeding %d cap", pruned, cfg.MaxTelemetryRecords)
 				}
 			}()
+		} else if err.Error() != lastDBErr {
+			lastDBErr = err.Error()
+			log.Printf("[DB] PostgreSQL connection failed (%v). Retrying in background...", err)
 		}
 	}
 
 	// Initial database connection attempt
 	tryConnectDB()
 	if db == nil {
-		log.Println("[Notice] TimescaleDB on port 5433 not detected yet. Running with resilient in-memory cache until database is up.")
-		log.Println("[Notice] To start database, run: docker compose up -d inside infra/")
+		log.Println("[Notice] PostgreSQL database not reachable yet. Running in temporary in-memory mode until database connects.")
+		log.Println("[Notice] Configure DATABASE_URL or POSTGRES_* env vars (or run: docker compose up -d inside infra/).")
 	}
 
 	// Background worker to auto-reconnect when TimescaleDB starts
@@ -397,6 +432,7 @@ func main() {
 	// Device Management & Provisioning
 	mux.HandleFunc("PATCH /api/v1/devices/{id}", api.AuthMiddleware(api.UpdateDevice))
 	mux.HandleFunc("PUT /api/v1/devices/{id}", api.AuthMiddleware(api.UpdateDevice))
+	mux.HandleFunc("GET /api/v1/devices/{id}/token", api.AuthMiddleware(api.RevealDeviceToken))
 	mux.HandleFunc("POST /api/v1/devices/{id}/token", api.AuthMiddleware(api.RegenerateDeviceToken))
 	mux.HandleFunc("DELETE /api/v1/devices/{id}", api.AuthMiddleware(api.DeleteDevice))
 	mux.HandleFunc("POST /api/v1/devices/reset", api.AuthMiddleware(api.ResetDevices))
