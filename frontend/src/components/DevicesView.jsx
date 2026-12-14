@@ -1,12 +1,16 @@
-import React, { useState } from 'react';
-import { Cpu, Plus, Wifi, Copy, Check, ShieldCheck, ArrowRight, Key, Trash2, Radio, Pencil, X, Eye, EyeOff, RotateCw, ShieldAlert, Lock } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Cpu, Plus, Wifi, Copy, Check, ShieldCheck, ArrowRight, Key, Trash2, Radio, Pencil, X, Eye, EyeOff, RotateCw, ShieldAlert, Lock, KeyRound, FileText, Download } from 'lucide-react';
 import {
   revealDeviceToken,
   regenerateDeviceToken,
   fetchDeviceCertificates,
   revokeDeviceCertificate,
   revokeDeviceAccess,
-  restoreDeviceAccess
+  restoreDeviceAccess,
+  fetchProvisioningConfig,
+  fetchProvisioningAuditLogs,
+  getDeviceCACertDownloadUrl,
+  getProvisioningCRLDownloadUrl
 } from '../api';
 
 export default function DevicesView({
@@ -17,6 +21,7 @@ export default function DevicesView({
   freshDeviceTokens = {},
   onTokenRotated,
   onOpenAddDevice,
+  onOpenClaimDevice,
   onSelectDevice,
   onNavigateToDashboard,
   onUpdateDevice,
@@ -37,6 +42,30 @@ export default function DevicesView({
   const [certsDevice, setCertsDevice] = useState(null);
   const [deviceCerts, setDeviceCerts] = useState([]);
   const [isLoadingCerts, setIsLoadingCerts] = useState(false);
+  const [provConfig, setProvConfig] = useState(null);
+  const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
+  const [auditEvents, setAuditEvents] = useState([]);
+  const [isLoadingAudit, setIsLoadingAudit] = useState(false);
+
+  const loadProvisioningStatus = useCallback(async () => {
+    const cfg = await fetchProvisioningConfig();
+    if (cfg) setProvConfig(cfg);
+  }, []);
+
+  useEffect(() => {
+    loadProvisioningStatus();
+  }, [loadProvisioningStatus]);
+
+  const handleOpenAuditModal = async () => {
+    setIsAuditModalOpen(true);
+    setIsLoadingAudit(true);
+    try {
+      const list = await fetchProvisioningAuditLogs(activeTenantId || '');
+      setAuditEvents(list);
+    } finally {
+      setIsLoadingAudit(false);
+    }
+  };
 
   const openEditModal = (device) => {
     setEditingDevice(device);
@@ -252,9 +281,20 @@ export default function DevicesView({
                 </button>
               )}
 
+              {onOpenClaimDevice && (
+                <button
+                  onClick={onOpenClaimDevice}
+                  className="px-3.5 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold text-xs flex items-center gap-1.5 transition shadow-xs cursor-pointer"
+                  title="Generate zero-touch claim token or X.509 mTLS onboarding"
+                >
+                  <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Zero-Touch / mTLS</span>
+                </button>
+              )}
+
               <button
                 onClick={onOpenAddDevice}
-                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-2 transition shadow-md shadow-emerald-500/20"
+                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center gap-2 transition shadow-md shadow-emerald-500/20 cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
                 <span>Register New Device</span>
@@ -266,6 +306,62 @@ export default function DevicesView({
               <span>Telemetry Monitor (Read-Only)</span>
             </div>
           )}
+        </div>
+      </div>
+
+      {/* Provisioning Security & X.509 mTLS PKI Status Bar */}
+      <div className="rounded-2xl p-4 bg-white border border-slate-200 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex items-start sm:items-center gap-3">
+          <div className="p-2.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 flex-shrink-0">
+            <ShieldCheck className="w-5 h-5" />
+          </div>
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold text-slate-900">Provisioning Security &amp; Device PKI</span>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase bg-emerald-100 text-emerald-800 border border-emerald-200">
+                Mode: {provConfig?.provisioning_mode || 'hybrid'}
+              </span>
+              {provConfig?.ca_available && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold bg-cyan-50 text-cyan-800 border border-cyan-200">
+                  ECDSA Root CA Ready ({provConfig?.cert_ttl_days || 90}d TTL)
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-500 font-mono">
+              {provConfig?.ca_fingerprint
+                ? `CA SHA-256: ${provConfig.ca_fingerprint.slice(0, 24)}…`
+                : 'Supports classic auth_token + AWS-style ECDSA CSR mTLS certificates'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <a
+            href={getDeviceCACertDownloadUrl()}
+            target="_blank"
+            rel="noreferrer"
+            className="px-2.5 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1.5 transition"
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-600" />
+            <span>Device CA (.crt)</span>
+          </a>
+          <a
+            href={getProvisioningCRLDownloadUrl()}
+            target="_blank"
+            rel="noreferrer"
+            className="px-2.5 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1.5 transition"
+          >
+            <Download className="w-3.5 h-3.5 text-amber-600" />
+            <span>CRL (.pem)</span>
+          </a>
+          <button
+            type="button"
+            onClick={handleOpenAuditModal}
+            className="px-2.5 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1.5 transition cursor-pointer"
+          >
+            <FileText className="w-3.5 h-3.5 text-indigo-600" />
+            <span>Audit Logs</span>
+          </button>
         </div>
       </div>
 
@@ -284,13 +380,24 @@ export default function DevicesView({
             </p>
           </div>
           {!isAdmin && (
-            <button
-              onClick={onOpenAddDevice}
-              className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs inline-flex items-center gap-2 transition shadow"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Register Sensor Device</span>
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                onClick={onOpenAddDevice}
+                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs inline-flex items-center gap-2 transition shadow cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Register Sensor Device</span>
+              </button>
+              {onOpenClaimDevice && (
+                <button
+                  onClick={onOpenClaimDevice}
+                  className="px-4 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold text-xs inline-flex items-center gap-2 transition shadow-xs cursor-pointer"
+                >
+                  <KeyRound className="w-4 h-4 text-amber-600" />
+                  <span>Zero-Touch / mTLS Claim</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
       ) : (
@@ -721,6 +828,52 @@ export default function DevicesView({
                         </button>
                       )}
                     </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Provisioning Audit Logs Modal */}
+      {isAuditModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-2xl w-full p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <FileText className="w-4 h-4 text-indigo-600" />
+                <h4 className="text-sm font-bold text-slate-900">Provisioning &amp; Certificate Audit Log</h4>
+              </div>
+              <button type="button" onClick={() => setIsAuditModalOpen(false)} className="p-1 text-slate-400 hover:text-slate-700">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {isLoadingAudit ? (
+              <p className="text-xs text-slate-500 py-6 text-center">Loading provisioning audit events...</p>
+            ) : auditEvents.length === 0 ? (
+              <p className="text-xs text-slate-500 py-6 text-center">No provisioning or certificate events recorded yet.</p>
+            ) : (
+              <div className="space-y-2 max-h-80 overflow-y-auto">
+                {auditEvents.map((ev) => (
+                  <div key={ev.id} className="p-3 rounded-xl border border-slate-200 bg-slate-50 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="px-2 py-0.5 rounded-md font-mono text-[10px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                          {ev.event_type}
+                        </span>
+                        {ev.device_id && <span className="font-mono font-bold text-slate-800">{ev.device_id}</span>}
+                        {ev.actor && <span className="text-[11px] text-slate-500">by {ev.actor}</span>}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 flex flex-wrap gap-2">
+                        {ev.client_ip && <span>IP: {ev.client_ip}</span>}
+                        {ev.hardware_id && <span>HW: {ev.hardware_id}</span>}
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-mono text-slate-400 whitespace-nowrap">
+                      {new Date(ev.created_at).toLocaleString()}
+                    </span>
                   </div>
                 ))}
               </div>

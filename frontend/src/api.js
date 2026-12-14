@@ -663,6 +663,10 @@ export function getDeviceCACertDownloadUrl() {
   return `${API_BASE_URL}/api/v1/provisioning/ca.crt`;
 }
 
+export function getProvisioningCRLDownloadUrl() {
+  return `${API_BASE_URL}/api/v1/provisioning/crl.pem`;
+}
+
 export async function fetchDeviceCertificates(deviceId, tenantId = '') {
   const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
   const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/certificates${query}`, {

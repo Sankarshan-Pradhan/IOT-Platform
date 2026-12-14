@@ -798,11 +798,11 @@ func (h *APIHandler) GetProvisioningConfig(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusUnauthorized, "Unauthorized: authentication required")
 		return
 	}
-	_, _, caPEM, err := h.ensureDeviceCA()
+	caCert, _, caPEM, err := h.ensureDeviceCA()
 	caAvailable := err == nil && caPEM != ""
 	var caFingerprint string
-	if h.deviceCACert != nil {
-		sum := sha256.Sum256(h.deviceCACert.Raw)
+	if caCert != nil {
+		sum := sha256.Sum256(caCert.Raw)
 		caFingerprint = hex.EncodeToString(sum[:])
 	}
 

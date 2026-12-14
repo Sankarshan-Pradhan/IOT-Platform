@@ -40,7 +40,7 @@ import {
   fetchTelemetryStats,
   triggerTelemetryPrune
 } from '../api';
-import { Sparkles, AlertCircle, Menu, Plus, Trash2, ArrowLeft, LayoutGrid, Gauge, WifiOff, History } from 'lucide-react';
+import { Sparkles, AlertCircle, Menu, Plus, Trash2, ArrowLeft, LayoutGrid, Gauge, WifiOff, History, KeyRound } from 'lucide-react';
 
 export default function UserDashboard({ currentUser, onLogout, adminUser, onBackToAdmin }) {
   // Navigation tabs: 'tenants' (Workspaces) | 'dashboard' (Live Dashboard) | 'devices' (Clients) | 'channels' (Groups)
@@ -1046,27 +1046,40 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
                   )}
 
                   {/* Two-Way Downlink Device Control & Actuation */}
-                  <DeviceControlPanel
-                    deviceId={selectedDeviceId}
-                    tenantId={activeTenant?.id}
-                    activeDeviceName={devices.find((d) => d.device_id === selectedDeviceId)?.name}
-                    authToken={freshDeviceTokens[selectedDeviceId] || devices.find((d) => d.device_id === selectedDeviceId)?.auth_token}
-                    firmwareVersion={devices.find((d) => d.device_id === selectedDeviceId)?.firmware_version}
-                    latestCommandEvent={latestCommandEvent}
-                    onTokenRotated={(devId, newTok) =>
-                      setFreshDeviceTokens((prev) => ({ ...prev, [devId]: newTok }))
-                    }
-                    onOtaDispatched={(devId, ver) =>
-                      setDevices((prev) =>
-                        prev.map((d) =>
-                          d.device_id === devId ? { ...d, firmware_version: `${ver} (flashing...)` } : d
-                        )
-                      )
-                    }
-                  />
+                  {(() => {
+                    const selectedDeviceObj = devices.find((d) => d.device_id === selectedDeviceId);
+                    return (
+                      <DeviceControlPanel
+                        deviceId={selectedDeviceId}
+                        tenantId={activeTenant?.id}
+                        activeDeviceName={selectedDeviceObj?.name}
+                        authToken={freshDeviceTokens[selectedDeviceId] || selectedDeviceObj?.auth_token}
+                        authMode={selectedDeviceObj?.auth_mode || 'token'}
+                        isRevoked={selectedDeviceObj?.status === 'revoked' || Boolean(selectedDeviceObj?.revoked_at)}
+                        certFingerprint={selectedDeviceObj?.cert_fingerprint || ''}
+                        certExpiresAt={selectedDeviceObj?.cert_expires_at || ''}
+                        firmwareVersion={selectedDeviceObj?.firmware_version}
+                        latestCommandEvent={latestCommandEvent}
+                        onTokenRotated={(devId, newTok) =>
+                          setFreshDeviceTokens((prev) => ({ ...prev, [devId]: newTok }))
+                        }
+                        onOtaDispatched={(devId, ver) =>
+                          setDevices((prev) =>
+                            prev.map((d) =>
+                              d.device_id === devId ? { ...d, firmware_version: `${ver} (flashing...)` } : d
+                            )
+                          )
+                        }
+                      />
+                    );
+                  })()}
                 </>
               ) : (
-                <EmptyDashboardState onAddDevice={() => handleOpenAddDevice('', 'new')} isAdmin={false} />
+                <EmptyDashboardState
+                  onAddDevice={() => handleOpenAddDevice('', 'new')}
+                  onClaimDevice={() => handleOpenAddDevice('', 'claim')}
+                  isAdmin={false}
+                />
               )}
 
               {/* Bottom Workspace Action Bar */}
@@ -1076,7 +1089,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
                   <span>Real-time continuous 5-second polling active across your workspace.</span>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {devices.length > 0 && (
                     <button
                       onClick={() => {
@@ -1092,8 +1105,15 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
                     </button>
                   )}
                   <button
+                    onClick={() => handleOpenAddDevice('', 'claim')}
+                    className="px-3.5 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold flex items-center gap-1.5 transition shadow-xs cursor-pointer"
+                  >
+                    <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Zero-Touch / mTLS</span>
+                  </button>
+                  <button
                     onClick={() => handleOpenAddDevice('', 'new')}
-                    className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold flex items-center gap-1.5 transition shadow-sm"
+                    className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold flex items-center gap-1.5 transition shadow-sm cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     <span>Register New Device</span>
@@ -1115,6 +1135,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
                 setFreshDeviceTokens((prev) => ({ ...prev, [devId]: newTok }))
               }
               onOpenAddDevice={() => handleOpenAddDevice('', 'new')}
+              onOpenClaimDevice={() => handleOpenAddDevice('', 'claim')}
               onSelectDevice={(id) => setSelectedDeviceId(id)}
               onNavigateToDashboard={() => setActiveTab('dashboard')}
               onUpdateDevice={handleUpdateDevice}

@@ -303,7 +303,7 @@ export default function AddDeviceModal({
             }`}
           >
             <KeyRound className="w-3.5 h-3.5 text-amber-500" />
-            <span>Claim Token</span>
+            <span>Zero-Touch / mTLS</span>
           </button>
         </div>
 

@@ -38,6 +38,10 @@ export default function DeviceControlPanel({
   tenantId,
   activeDeviceName,
   authToken,
+  authMode = 'token',
+  isRevoked = false,
+  certFingerprint = '',
+  certExpiresAt = '',
   firmwareVersion,
   latestCommandEvent,
   onTokenRotated,
@@ -585,53 +589,83 @@ export default function DeviceControlPanel({
             <div className="flex items-center justify-between mb-2">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
                 <Cpu className="w-3.5 h-3.5 text-emerald-600" />
-                Edge Auth & OTA
+                Edge Auth &amp; OTA
               </span>
-              <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 max-w-[120px] truncate" title={firmwareVersion || 'v1.0.0'}>
-                {firmwareVersion || 'v1.0.0'}
-              </span>
+              <div className="flex items-center gap-1">
+                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                  isRevoked
+                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                    : authMode === 'mtls'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-slate-100 text-slate-700 border-slate-200'
+                }`}>
+                  {isRevoked ? 'REVOKED' : authMode === 'mtls' ? 'mTLS X.509' : 'Token'}
+                </span>
+                <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 max-w-[90px] truncate" title={firmwareVersion || 'v1.0.0'}>
+                  {firmwareVersion || 'v1.0.0'}
+                </span>
+              </div>
             </div>
-            <h4 className="text-xs font-bold text-slate-800">Token & Firmware Flashing</h4>
-            <p className="text-[11px] text-slate-500 mt-0.5">Secure per-device token & remote OTA updates.</p>
+            <h4 className="text-xs font-bold text-slate-800">
+              {authMode === 'mtls' ? 'X.509 mTLS & Firmware Flashing' : 'Token & Firmware Flashing'}
+            </h4>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {authMode === 'mtls'
+                ? 'Authenticated via CA-signed X.509 client certificate (no static password).'
+                : 'Secure per-device token & remote OTA updates.'}
+            </p>
 
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={handleToggleRevealToken}
-                disabled={isRevealingToken || isLoading}
-                className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
-                title={showTokenText && !isTokenMasked ? 'Hide Device Auth Token' : 'Reveal Device Auth Token'}
-              >
-                {showTokenText && !isTokenMasked ? <EyeOff className="w-3 h-3 text-slate-500" /> : <Eye className="w-3 h-3 text-emerald-600" />}
-                <span>{isRevealingToken ? 'Loading...' : showTokenText && !isTokenMasked ? 'Hide' : 'Show'}</span>
-              </button>
+            {authMode === 'mtls' ? (
+              <div className="mt-2.5 text-[10px] font-mono text-slate-600 bg-white border border-slate-200 rounded-md px-2 py-1.5 space-y-0.5">
+                <div className="truncate" title={certFingerprint || ''}>
+                  FP: {certFingerprint ? `${certFingerprint.slice(0, 18)}…` : 'Active X.509 Client Cert'}
+                </div>
+                {certExpiresAt && (
+                  <div className="text-slate-500">Expires: {new Date(certExpiresAt).toLocaleDateString()}</div>
+                )}
+              </div>
+            ) : (
+              <>
+                <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleToggleRevealToken}
+                    disabled={isRevealingToken || isLoading}
+                    className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                    title={showTokenText && !isTokenMasked ? 'Hide Device Auth Token' : 'Reveal Device Auth Token'}
+                  >
+                    {showTokenText && !isTokenMasked ? <EyeOff className="w-3 h-3 text-slate-500" /> : <Eye className="w-3 h-3 text-emerald-600" />}
+                    <span>{isRevealingToken ? 'Loading...' : showTokenText && !isTokenMasked ? 'Hide' : 'Show'}</span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={handleCopyToken}
-                disabled={isRevealingToken || isLoading}
-                className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
-                title="Copy Device Auth Token"
-              >
-                {tokenCopied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3 text-slate-500" />}
-                <span>{tokenCopied ? 'Copied' : 'Copy Token'}</span>
-              </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyToken}
+                    disabled={isRevealingToken || isLoading}
+                    className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                    title="Copy Device Auth Token"
+                  >
+                    {tokenCopied ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3 text-slate-500" />}
+                    <span>{tokenCopied ? 'Copied' : 'Copy Token'}</span>
+                  </button>
 
-              <button
-                type="button"
-                onClick={handleRotateToken}
-                disabled={isLoading || isRevealingToken}
-                className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
-                title="Rotate Auth Token"
-              >
-                <Key className="w-3 h-3 text-amber-600" />
-                <span>Rotate</span>
-              </button>
-            </div>
-            {currentToken && (
-              <p className="mt-1.5 text-[10px] font-mono text-slate-600 bg-white border border-slate-200 rounded-md px-2 py-1 break-all select-all" title={showTokenText && !isTokenMasked ? currentToken : 'Click Show to reveal full token'}>
-                {showTokenText && !isTokenMasked ? currentToken : maskDisplayToken(currentToken)}
-              </p>
+                  <button
+                    type="button"
+                    onClick={handleRotateToken}
+                    disabled={isLoading || isRevealingToken}
+                    className="px-2 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-semibold flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                    title="Rotate Auth Token"
+                  >
+                    <Key className="w-3 h-3 text-amber-600" />
+                    <span>Rotate</span>
+                  </button>
+                </div>
+                {currentToken && (
+                  <p className="mt-1.5 text-[10px] font-mono text-slate-600 bg-white border border-slate-200 rounded-md px-2 py-1 break-all select-all" title={showTokenText && !isTokenMasked ? currentToken : 'Click Show to reveal full token'}>
+                    {showTokenText && !isTokenMasked ? currentToken : maskDisplayToken(currentToken)}
+                  </p>
+                )}
+              </>
             )}
           </div>
 

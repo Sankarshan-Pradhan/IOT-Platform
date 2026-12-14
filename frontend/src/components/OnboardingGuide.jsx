@@ -9,7 +9,8 @@ import {
   ChevronRight, 
   Plus, 
   CheckCircle2,
-  Info
+  Info,
+  KeyRound
 } from 'lucide-react';
 
 export function OnboardingBanner({ isVisible, onClose, onAddDevice }) {
@@ -115,7 +116,7 @@ export function OnboardingBanner({ isVisible, onClose, onAddDevice }) {
   );
 }
 
-export function EmptyDashboardState({ onAddDevice, isAdmin = false }) {
+export function EmptyDashboardState({ onAddDevice, onClaimDevice, isAdmin = false }) {
   return (
     <div className="rounded-2xl p-8 sm:p-12 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center space-y-5 shadow-sm">
       <div className="w-16 h-16 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/20 flex items-center justify-center mx-auto shadow-inner">
@@ -137,11 +138,20 @@ export function EmptyDashboardState({ onAddDevice, isAdmin = false }) {
         <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
           <button
             onClick={onAddDevice}
-            className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs inline-flex items-center gap-2 transition shadow-md shadow-emerald-500/20"
+            className="px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs inline-flex items-center gap-2 transition shadow-md shadow-emerald-500/20 cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Register a Sensor Device</span>
           </button>
+          {onClaimDevice && (
+            <button
+              onClick={onClaimDevice}
+              className="px-5 py-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold text-xs inline-flex items-center gap-2 transition shadow-xs cursor-pointer"
+            >
+              <KeyRound className="w-4 h-4 text-amber-600" />
+              <span>Zero-Touch / mTLS Claim</span>
+            </button>
+          )}
         </div>
       )}
     </div>
