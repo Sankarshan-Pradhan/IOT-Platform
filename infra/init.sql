@@ -79,6 +79,9 @@ CREATE TABLE IF NOT EXISTS devices (
     auth_token VARCHAR(128),
     auth_token_hash VARCHAR(128),
     auth_token_enc TEXT,
+    auth_mode VARCHAR(32) NOT NULL DEFAULT 'token',
+    revoked_at TIMESTAMPTZ,
+    revoked_reason TEXT,
     firmware_version VARCHAR(64) DEFAULT 'v1.0.0',
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -91,7 +94,7 @@ CREATE INDEX IF NOT EXISTS idx_devices_channel_id ON devices(channel_id);
 CREATE INDEX IF NOT EXISTS idx_devices_status ON devices(status);
 CREATE INDEX IF NOT EXISTS idx_devices_auth_token_hash ON devices(auth_token_hash);
 
--- Migration safety: ensure channel_id and auth_token_hash columns exist if table was previously created
+-- Migration safety: ensure channel_id, auth_token_hash, auth_token_enc, and mTLS/revocation columns exist
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -114,6 +117,24 @@ BEGIN
     ) THEN
         ALTER TABLE devices ADD COLUMN auth_token_enc TEXT;
     END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns 
+        WHERE table_name = 'devices' AND column_name = 'auth_mode'
+    ) THEN
+        ALTER TABLE devices ADD COLUMN auth_mode VARCHAR(32) NOT NULL DEFAULT 'token';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns 
+        WHERE table_name = 'devices' AND column_name = 'revoked_at'
+    ) THEN
+        ALTER TABLE devices ADD COLUMN revoked_at TIMESTAMPTZ;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM information_schema.columns 
+        WHERE table_name = 'devices' AND column_name = 'revoked_reason'
+    ) THEN
+        ALTER TABLE devices ADD COLUMN revoked_reason TEXT;
+    END IF;
 END $$;
 
 -- 3.1 Provisioning Tokens Table (Bootstrap / Claim tokens for zero-touch onboarding)
@@ -127,6 +148,8 @@ CREATE TABLE IF NOT EXISTS provisioning_tokens (
     name_prefix VARCHAR(128) DEFAULT 'ESP32 Sensor',
     max_uses INTEGER NOT NULL DEFAULT 1,
     uses_count INTEGER NOT NULL DEFAULT 0,
+    allow_reclaim BOOLEAN NOT NULL DEFAULT TRUE,
+    require_mtls BOOLEAN NOT NULL DEFAULT FALSE,
     expires_at TIMESTAMPTZ NOT NULL,
     created_by VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -134,6 +157,41 @@ CREATE TABLE IF NOT EXISTS provisioning_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_provisioning_tokens_tenant ON provisioning_tokens(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_provisioning_tokens_hash ON provisioning_tokens(token_hash);
+
+-- 3.2 Device X.509 Client Certificates (AWS IoT Core-style mTLS identity registry)
+CREATE TABLE IF NOT EXISTS device_certificates (
+    id VARCHAR(64) PRIMARY KEY,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    device_id VARCHAR(100) NOT NULL,
+    serial_number VARCHAR(128) NOT NULL UNIQUE,
+    fingerprint_sha256 VARCHAR(128) NOT NULL,
+    subject_cn VARCHAR(255) NOT NULL,
+    cert_pem TEXT NOT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'ACTIVE',
+    revoked_reason TEXT,
+    not_before TIMESTAMPTZ NOT NULL,
+    not_after TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_certs_tenant_device ON device_certificates(tenant_id, device_id);
+CREATE INDEX IF NOT EXISTS idx_device_certs_status ON device_certificates(status);
+
+-- 3.3 Provisioning & Certificate Lifecycle Audit Trail
+CREATE TABLE IF NOT EXISTS provisioning_audit_logs (
+    id VARCHAR(64) PRIMARY KEY,
+    tenant_id VARCHAR(64),
+    device_id VARCHAR(100),
+    event_type VARCHAR(64) NOT NULL,
+    actor VARCHAR(128),
+    client_ip VARCHAR(64),
+    hardware_id VARCHAR(128),
+    details JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_prov_audit_tenant_time ON provisioning_audit_logs(tenant_id, created_at DESC);
 
 -- 4. Telemetry Table (Time-series hypertable for high-throughput metrics)
 CREATE TABLE IF NOT EXISTS telemetry (

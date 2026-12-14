@@ -1,0 +1,36 @@
+# AWS IoT Core-Style mTLS + Dynamic Security Reference Configuration for Eclipse Mosquitto 2.x
+# Devices authenticate via X.509 client certificates (CN = <tenant_id>:<device_id>) on port 8883.
+# To switch back to classic token-only mode, mount infra/mosquitto.conf (or mosquitto-tls.conf.example)
+# and set PROVISIONING_SECURITY_MODE=token_only.
+
+per_listener_settings false
+
+# 1. Internal Docker-network listener for Go backend DynSec control & telemetry subscription
+# (Do NOT publish port 1883 on the host when running in production mTLS mode)
+listener 1883 0.0.0.0
+require_certificate false
+
+# 2. Public Encrypted MQTTS Listener with Mandatory Client Certificate Authentication (mTLS)
+listener 8883 0.0.0.0
+cafile /mosquitto/certs/device-ca.crt
+certfile /mosquitto/certs/server.crt
+keyfile /mosquitto/certs/server.key
+tls_version tlsv1.2
+require_certificate true
+use_identity_as_username true
+# Optional CRL synced from GET /api/v1/provisioning/crl.pem (or shared ca_data volume):
+# crlfile /mosquitto/certs/crl.pem
+
+# Dynamic Security Authentication & Per-Tenant/Per-Device Topic ACLs
+allow_anonymous false
+plugin /usr/lib/mosquitto_dynamic_security.so
+plugin_opt_config_file /mosquitto/data/dynamic-security.json
+
+persistence true
+persistence_location /mosquitto/data/
+
+log_dest stdout
+log_type error
+log_type warning
+log_type notice
+log_type information

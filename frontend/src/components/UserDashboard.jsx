@@ -1120,6 +1120,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
               onUpdateDevice={handleUpdateDevice}
               onDeleteDevice={handleDeleteDevice}
               onResetAllDevices={handleResetAllDevices}
+              onDevicesChanged={loadUserData}
               isAdmin={false}
             />
           )}

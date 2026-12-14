@@ -281,8 +281,12 @@ func main() {
 
 	var db *sql.DB
 	api := handlers.NewAPIHandler(nil, cfg.AdminAPIKey)
+	if strings.TrimSpace(os.Getenv("DEVICE_CA_DIR")) == "" && strings.TrimSpace(os.Getenv("DEVICE_CA_CERT_FILE")) == "" {
+		api.SetDeviceCADir("./data/certs")
+	}
 	api.SetTelemetryRetention(cfg.MaxTelemetryRecords, cfg.PruneIntervalSeconds)
 	log.Printf("[RETENTION] Telemetry retention policy active: max %d records (prune interval: %ds)", cfg.MaxTelemetryRecords, cfg.PruneIntervalSeconds)
+	log.Printf("[PROVISIONING] Security mode active: %s", api.GetProvisioningSecurityMode())
 
 	// Initialize Redis High-Speed L1 Cache & Distributed Rate Limiter
 	redisAddr := fmt.Sprintf("%s:%s", cfg.RedisHost, cfg.RedisPort)
@@ -320,6 +324,7 @@ func main() {
 		log.Printf("[MQTT TLS] Encrypted broker transport enabled (CA=%q, insecure=%v)", cfg.MQTTTLSCAFile, cfg.MQTTTLSInsecure)
 	}
 	mqttSvc := mqtt.NewMQTTServiceWithTLS(cfg.MQTTBrokerURL, cfg.MQTTClientID, cfg.MQTTUsername, cfg.MQTTPassword, cfg.MQTTDynSecEnabled, mqttTLSCfg, api)
+	mqttSvc.SetOnConnectCallback(api.ReconcileMQTTDynamicSecurity)
 	api.SetMQTTPublisher(mqttSvc)
 	if err := mqttSvc.Start(); err != nil {
 		log.Printf("[MQTT] Notice: Broker not yet connected (%s): %v. Auto-reconnect retry loop active.", cfg.MQTTBrokerURL, err)
@@ -440,6 +445,15 @@ func main() {
 	mux.HandleFunc("GET /api/v1/devices/provision-tokens", api.AuthMiddleware(api.ListProvisioningTokens))
 	mux.HandleFunc("DELETE /api/v1/devices/provision-tokens/{id}", api.AuthMiddleware(api.DeleteProvisioningToken))
 	mux.HandleFunc("POST /api/v1/devices/claim", api.ClaimDevice)
+	mux.HandleFunc("POST /api/v1/devices/renew-cert", api.RenewDeviceCertificate)
+	mux.HandleFunc("GET /api/v1/devices/{id}/certificates", api.AuthMiddleware(api.ListDeviceCertificates))
+	mux.HandleFunc("POST /api/v1/devices/{id}/certificates/{serial}/revoke", api.AuthMiddleware(api.RevokeDeviceCertificate))
+	mux.HandleFunc("POST /api/v1/devices/{id}/revoke", api.AuthMiddleware(api.RevokeDevice))
+	mux.HandleFunc("POST /api/v1/devices/{id}/restore", api.AuthMiddleware(api.RestoreDevice))
+	mux.HandleFunc("GET /api/v1/provisioning/config", api.AuthMiddleware(api.GetProvisioningConfig))
+	mux.HandleFunc("GET /api/v1/provisioning/ca.crt", api.GetDeviceCACert)
+	mux.HandleFunc("GET /api/v1/provisioning/crl.pem", api.GetProvisioningCRL)
+	mux.HandleFunc("GET /api/v1/provisioning/audit", api.AuthMiddleware(api.GetProvisioningAuditLogs))
 
 	// Downlink Device Control & Actuation Commands
 	mux.HandleFunc("POST /api/v1/devices/{id}/commands", api.AuthMiddleware(api.SendCommand))

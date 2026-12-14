@@ -24,6 +24,7 @@ services:
     ports: !reset []
     environment:
       APP_ENV: "production"
+      PROVISIONING_SECURITY_MODE: "${PROVISIONING_SECURITY_MODE:-hybrid}"
       ALLOW_AUTO_PROVISION: "false"
       REQUIRE_MQTT_DEVICE_TOKEN: "true"
       MQTT_DYNSEC_ENABLED: "true"

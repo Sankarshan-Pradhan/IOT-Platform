@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
-import { Cpu, Plus, Wifi, Copy, Check, ShieldCheck, ArrowRight, Key, Trash2, Radio, Pencil, X, Eye, EyeOff, RotateCw } from 'lucide-react';
-import { revealDeviceToken, regenerateDeviceToken } from '../api';
+import { Cpu, Plus, Wifi, Copy, Check, ShieldCheck, ArrowRight, Key, Trash2, Radio, Pencil, X, Eye, EyeOff, RotateCw, ShieldAlert, Lock } from 'lucide-react';
+import {
+  revealDeviceToken,
+  regenerateDeviceToken,
+  fetchDeviceCertificates,
+  revokeDeviceCertificate,
+  revokeDeviceAccess,
+  restoreDeviceAccess
+} from '../api';
 
 export default function DevicesView({
   devices,
@@ -15,6 +22,7 @@ export default function DevicesView({
   onUpdateDevice,
   onDeleteDevice,
   onResetAllDevices,
+  onDevicesChanged,
   isAdmin = false,
 }) {
   const [copiedId, setCopiedId] = useState(null);
@@ -26,6 +34,9 @@ export default function DevicesView({
   const [visibleTokens, setVisibleTokens] = useState({});
   const [loadingTokenId, setLoadingTokenId] = useState(null);
   const [tokenFeedback, setTokenFeedback] = useState({});
+  const [certsDevice, setCertsDevice] = useState(null);
+  const [deviceCerts, setDeviceCerts] = useState([]);
+  const [isLoadingCerts, setIsLoadingCerts] = useState(false);
 
   const openEditModal = (device) => {
     setEditingDevice(device);
@@ -163,6 +174,51 @@ export default function DevicesView({
     }
   };
 
+  const handleOpenCertsModal = async (device) => {
+    setCertsDevice(device);
+    setIsLoadingCerts(true);
+    try {
+      const list = await fetchDeviceCertificates(device.device_id, device.tenant_id || activeTenantId || '');
+      setDeviceCerts(list);
+    } catch (err) {
+      setCardTokenNotice(device.device_id, 'error', err.message);
+      setCertsDevice(null);
+    } finally {
+      setIsLoadingCerts(false);
+    }
+  };
+
+  const handleRevokeCert = async (serial) => {
+    if (!certsDevice) return;
+    if (!window.confirm(`Revoke certificate ${serial.slice(0, 12)}...? The device will lose mTLS access until re-claimed.`)) return;
+    try {
+      await revokeDeviceCertificate(certsDevice.device_id, serial, certsDevice.tenant_id || activeTenantId || '', 'Revoked via dashboard');
+      const list = await fetchDeviceCertificates(certsDevice.device_id, certsDevice.tenant_id || activeTenantId || '');
+      setDeviceCerts(list);
+      if (onDevicesChanged) await onDevicesChanged();
+    } catch (err) {
+      alert(`Failed revoking certificate: ${err.message}`);
+    }
+  };
+
+  const handleToggleRevokeDevice = async (device) => {
+    const isRevoked = device.status === 'revoked' || Boolean(device.revoked_at);
+    const tenant = device.tenant_id || activeTenantId || '';
+    try {
+      if (isRevoked) {
+        await restoreDeviceAccess(device.device_id, tenant);
+        setCardTokenNotice(device.device_id, 'success', 'Device restored. Re-claim if prior certs were revoked.');
+      } else {
+        if (!window.confirm(`Quarantine & revoke access for "${device.name || device.device_id}"? Telemetry history will be preserved.`)) return;
+        await revokeDeviceAccess(device.device_id, tenant, 'Revoked via dashboard');
+        setCardTokenNotice(device.device_id, 'error', 'Device revoked & quarantined.');
+      }
+      if (onDevicesChanged) await onDevicesChanged();
+    } catch (err) {
+      setCardTokenNotice(device.device_id, 'error', err.message);
+    }
+  };
+
   return (
     <div className="space-y-6">
       
@@ -241,7 +297,9 @@ export default function DevicesView({
         /* Devices Grid */
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {devices.map((device) => {
-            const isOnline = device.status === 'online';
+            const isRevoked = device.status === 'revoked' || Boolean(device.revoked_at);
+            const isOnline = !isRevoked && device.status === 'online';
+            const isMTLS = device.auth_mode === 'mtls';
             const latest = isOnline ? latestDataMap[device.device_id] : null;
             const payload = latest?.payload || {};
 
@@ -252,23 +310,34 @@ export default function DevicesView({
               >
                 <div>
                   <div className="flex items-start justify-between gap-2 mb-3">
-                    <div className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-emerald-600 dark:text-emerald-400">
-                      <Cpu className="w-5 h-5" />
+                    <div className="flex items-center gap-2">
+                      <div className="p-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-emerald-600 dark:text-emerald-400">
+                        <Cpu className="w-5 h-5" />
+                      </div>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                        isMTLS
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                      }`}>
+                        {isMTLS ? 'mTLS X.509' : 'Token Auth'}
+                      </span>
                     </div>
 
                     <span
                       className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold ${
-                        isOnline
+                        isRevoked
+                          ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                          : isOnline
                           ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-400 dark:border-emerald-500/30'
                           : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700'
                       }`}
                     >
                       <span
                         className={`w-1.5 h-1.5 rounded-full ${
-                          isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
+                          isRevoked ? 'bg-rose-500' : isOnline ? 'bg-emerald-500 animate-pulse' : 'bg-slate-400'
                         }`}
                       />
-                      {device.status || 'offline'}
+                      {isRevoked ? 'revoked' : (device.status || 'offline')}
                     </span>
                   </div>
 
@@ -293,6 +362,19 @@ export default function DevicesView({
                           title="Edit Device"
                         >
                           <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {!isAdmin && (
+                        <button
+                          onClick={() => handleToggleRevokeDevice(device)}
+                          className={`transition p-1 rounded-md ${
+                            isRevoked
+                              ? 'text-emerald-600 hover:bg-emerald-50'
+                              : 'text-amber-600 hover:bg-amber-50'
+                          }`}
+                          title={isRevoked ? 'Restore Device Access' : 'Revoke / Quarantine Device'}
+                        >
+                          <ShieldAlert className="w-3.5 h-3.5" />
                         </button>
                       )}
                       {!isAdmin && (
@@ -391,55 +473,82 @@ export default function DevicesView({
                       <div className="mt-3 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-1.5">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1">
-                            <Key className="w-3 h-3 text-amber-500" />
-                            <span>Auth Token</span>
+                            {isMTLS ? <Lock className="w-3 h-3 text-emerald-600" /> : <Key className="w-3 h-3 text-amber-500" />}
+                            <span>{isMTLS ? 'mTLS Client Cert' : 'Auth Token'}</span>
                           </span>
 
                           <div className="flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleTokenVisibility(device)}
-                              disabled={isBusy}
-                              className="px-1.5 py-0.5 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[10px] font-semibold text-slate-600 inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
-                              title={isVisible ? 'Hide Auth Token' : 'Show Auth Token'}
-                            >
-                              {isVisible ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3 text-emerald-600" />}
-                              <span>{isBusy ? '...' : isVisible ? 'Hide' : 'Show'}</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => handleCopyAuthToken(device)}
-                              disabled={isBusy}
-                              className="px-1.5 py-0.5 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[10px] font-semibold text-slate-600 inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
-                              title="Copy Auth Token"
-                            >
-                              {copiedId === `token:${device.device_id}` ? (
-                                <Check className="w-3 h-3 text-emerald-600" />
-                              ) : (
-                                <Copy className="w-3 h-3" />
-                              )}
-                              <span>{copiedId === `token:${device.device_id}` ? 'Copied' : 'Copy'}</span>
-                            </button>
-
-                            {!isAdmin && (
+                            {isMTLS ? (
                               <button
                                 type="button"
-                                onClick={() => handleRotateAuthToken(device)}
-                                disabled={isBusy}
-                                className="px-1.5 py-0.5 rounded bg-white border border-slate-200 hover:bg-amber-50 text-[10px] font-semibold text-amber-700 inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
-                                title="Rotate Auth Token (generates a new token)"
+                                onClick={() => handleOpenCertsModal(device)}
+                                className="px-2 py-0.5 rounded bg-white border border-emerald-200 hover:bg-emerald-50 text-[10px] font-semibold text-emerald-700 inline-flex items-center gap-1 transition cursor-pointer"
+                                title="View & manage X.509 certificates"
                               >
-                                <RotateCw className={`w-3 h-3 ${isBusy ? 'animate-spin' : ''}`} />
-                                <span>Rotate</span>
+                                <ShieldCheck className="w-3 h-3" />
+                                <span>Certificates</span>
                               </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleTokenVisibility(device)}
+                                  disabled={isBusy}
+                                  className="px-1.5 py-0.5 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[10px] font-semibold text-slate-600 inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                                  title={isVisible ? 'Hide Auth Token' : 'Show Auth Token'}
+                                >
+                                  {isVisible ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3 text-emerald-600" />}
+                                  <span>{isBusy ? '...' : isVisible ? 'Hide' : 'Show'}</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyAuthToken(device)}
+                                  disabled={isBusy}
+                                  className="px-1.5 py-0.5 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[10px] font-semibold text-slate-600 inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                                  title="Copy Auth Token"
+                                >
+                                  {copiedId === `token:${device.device_id}` ? (
+                                    <Check className="w-3 h-3 text-emerald-600" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                  <span>{copiedId === `token:${device.device_id}` ? 'Copied' : 'Copy'}</span>
+                                </button>
+
+                                {!isAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRotateAuthToken(device)}
+                                    disabled={isBusy}
+                                    className="px-1.5 py-0.5 rounded bg-white border border-slate-200 hover:bg-amber-50 text-[10px] font-semibold text-amber-700 inline-flex items-center gap-1 transition cursor-pointer disabled:opacity-50"
+                                    title="Rotate Auth Token (generates a new token)"
+                                  >
+                                    <RotateCw className={`w-3 h-3 ${isBusy ? 'animate-spin' : ''}`} />
+                                    <span>Rotate</span>
+                                  </button>
+                                )}
+                              </>
                             )}
                           </div>
                         </div>
 
-                        <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 break-all select-all">
-                          {tokenDisplay}
-                        </div>
+                        {isMTLS ? (
+                          <div className="text-[11px] text-slate-700 bg-white border border-slate-200 rounded-lg px-2 py-1 space-y-0.5">
+                            <div className="font-mono truncate" title={device.cert_fingerprint || ''}>
+                              FP: {device.cert_fingerprint ? `${device.cert_fingerprint.slice(0, 16)}…` : 'Managed X.509 mTLS'}
+                            </div>
+                            {device.cert_expires_at && (
+                              <div className="text-[10px] text-slate-500">
+                                Expires: {new Date(device.cert_expires_at).toLocaleDateString()}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 break-all select-all">
+                            {tokenDisplay}
+                          </div>
+                        )}
 
                         {effectiveTenantId && (
                           <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 pt-0.5">
@@ -561,6 +670,62 @@ export default function DevicesView({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* X.509 Certificates Modal */}
+      {certsDevice && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                <h4 className="text-sm font-bold text-slate-900">
+                  X.509 Certificates — {certsDevice.name || certsDevice.device_id}
+                </h4>
+              </div>
+              <button type="button" onClick={() => setCertsDevice(null)} className="p-1 text-slate-400 hover:text-slate-700">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {isLoadingCerts ? (
+              <p className="text-xs text-slate-500 py-4 text-center">Loading device certificates...</p>
+            ) : deviceCerts.length === 0 ? (
+              <p className="text-xs text-slate-500 py-4 text-center">No certificates issued for this device yet.</p>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto">
+                {deviceCerts.map((cert) => (
+                  <div key={cert.id} className="p-3 rounded-xl border border-slate-200 bg-slate-50 text-xs space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-bold text-slate-800">Serial: {cert.serial_number.slice(0, 16)}…</span>
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        cert.status === 'ACTIVE'
+                          ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                          : 'bg-rose-100 text-rose-800 border border-rose-200'
+                      }`}>
+                        {cert.status}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-600 break-all">CN: {cert.subject_cn}</div>
+                    <div className="text-[10px] font-mono text-slate-500 break-all">SHA-256: {cert.fingerprint_sha256}</div>
+                    <div className="flex items-center justify-between pt-1 text-[10px] text-slate-500">
+                      <span>Expires: {new Date(cert.not_after).toLocaleString()}</span>
+                      {!isAdmin && cert.status === 'ACTIVE' && (
+                        <button
+                          type="button"
+                          onClick={() => handleRevokeCert(cert.serial_number)}
+                          className="px-2 py-0.5 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold"
+                        >
+                          Revoke Cert
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

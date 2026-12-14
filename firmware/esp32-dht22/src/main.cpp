@@ -5,18 +5,19 @@
  * Features:
  *  - Zero-Touch Provisioning:
  *      * Built-in SoftAP Captive Portal (IoT-Setup-XXXX -> http://192.168.4.1)
- *      * NVS Persistent Storage (Preferences) for Wi-Fi, Server, & Credentials
- *      * Claim-Token Exchange (POST /api/v1/devices/claim) -> permanent auth_token
+ *      * NVS Persistent Storage (Preferences) for Wi-Fi, Server, Keys & Credentials
+ *      * Claim-Token Exchange (POST /api/v1/devices/claim) -> auth_token OR on-chip ECDSA CSR -> X.509 mTLS certificate
  *      * Factory Reset via BOOT button (GPIO 0 held 3s) or downlink "factory_reset"
- *  - Authenticated MQTT (username: <tenant_id>:<device_id>, password: <auth_token>)
+ *  - Authenticated MQTT (Token or X.509 mTLS over WiFiClientSecure)
  *  - Tenant-Scoped Topics: tenants/<tenant_id>/devices/<device_id>/...
- *  - Authenticated HTTP Fallback (X-Device-Token & X-Tenant-ID headers)
+ *  - Authenticated HTTP/HTTPS Fallback
  *  - Two-Way Downlink Actuation (set_relay, toggle_led, set_interval, reboot, ota_update, factory_reset)
  * ==============================================================================
  */
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <HTTPClient.h>
@@ -25,6 +26,11 @@
 #include <DHT.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/ecp.h>
+#include <mbedtls/x509_csr.h>
+#include <mbedtls/entropy.h>
+#include <mbedtls/ctr_drbg.h>
 #include "config.h"
 
 #ifndef MQTT_USER
@@ -57,11 +63,21 @@
 #ifndef SETUP_AP_PASSWORD
 #define SETUP_AP_PASSWORD "iot-setup-2026"
 #endif
+#ifndef USE_TLS
+#define USE_TLS false
+#endif
+#ifndef USE_MTLS_PROVISIONING
+#define USE_MTLS_PROVISIONING false
+#endif
+#ifndef TLS_ROOT_CA_PEM
+#define TLS_ROOT_CA_PEM ""
+#endif
 
 // ------------------------------------------------------------------------------
 // Global Instances & Objects
 // ------------------------------------------------------------------------------
 WiFiClient espClient;
+WiFiClientSecure espSecureClient;
 PubSubClient mqttClient(espClient);
 DHT dht(DHT_PIN, DHT_TYPE);
 Preferences prefs;
@@ -80,6 +96,11 @@ static String runtimeDeviceName;
 static String runtimeDeviceID;
 static String runtimeTenantID;
 static String runtimeAuthToken;
+static String runtimePrivKeyPEM;
+static String runtimeClientCertPEM;
+static String runtimeCaCertPEM;
+static bool   runtimeUseTLS  = USE_TLS;
+static bool   runtimeUseMTLS = USE_MTLS_PROVISIONING;
 
 static bool isPortalActive = false;
 static bool isProvisioned  = false;
@@ -136,17 +157,22 @@ static String htmlEscape(const String& in) {
 
 void loadProvisioningFromNVS() {
     prefs.begin("iot_prov", false);
-    runtimeWifiSSID    = prefs.getString("wifi_ssid", WIFI_SSID);
-    runtimeWifiPass    = prefs.getString("wifi_pass", WIFI_PASSWORD);
-    runtimeMqttBroker  = prefs.getString("mqtt_broker", MQTT_BROKER);
-    runtimeMqttPort    = (uint16_t)prefs.getUInt("mqtt_port", MQTT_PORT);
-    runtimeBackendHost = prefs.getString("backend_host", BACKEND_HOST);
-    runtimeBackendPort = (uint16_t)prefs.getUInt("backend_port", BACKEND_PORT);
-    runtimeClaimToken  = prefs.getString("claim_token", CLAIM_TOKEN);
-    runtimeDeviceName  = prefs.getString("device_name", "");
-    runtimeDeviceID    = prefs.getString("device_id", DEVICE_ID);
-    runtimeTenantID    = prefs.getString("tenant_id", TENANT_ID);
-    runtimeAuthToken   = prefs.getString("auth_token", DEVICE_AUTH_TOKEN);
+    runtimeWifiSSID      = prefs.getString("wifi_ssid", WIFI_SSID);
+    runtimeWifiPass      = prefs.getString("wifi_pass", WIFI_PASSWORD);
+    runtimeMqttBroker    = prefs.getString("mqtt_broker", MQTT_BROKER);
+    runtimeMqttPort      = (uint16_t)prefs.getUInt("mqtt_port", MQTT_PORT);
+    runtimeBackendHost   = prefs.getString("backend_host", BACKEND_HOST);
+    runtimeBackendPort   = (uint16_t)prefs.getUInt("backend_port", BACKEND_PORT);
+    runtimeClaimToken    = prefs.getString("claim_token", CLAIM_TOKEN);
+    runtimeDeviceName    = prefs.getString("device_name", "");
+    runtimeDeviceID      = prefs.getString("device_id", DEVICE_ID);
+    runtimeTenantID      = prefs.getString("tenant_id", TENANT_ID);
+    runtimeAuthToken     = prefs.getString("auth_token", DEVICE_AUTH_TOKEN);
+    runtimePrivKeyPEM    = prefs.getString("priv_key_pem", "");
+    runtimeClientCertPEM = prefs.getString("client_cert_pem", "");
+    runtimeCaCertPEM     = prefs.getString("ca_cert_pem", TLS_ROOT_CA_PEM);
+    runtimeUseTLS        = prefs.getBool("use_tls", USE_TLS);
+    runtimeUseMTLS       = prefs.getBool("use_mtls", USE_MTLS_PROVISIONING);
     prefs.end();
 
     if (runtimeMqttBroker.length() == 0)  runtimeMqttBroker = MQTT_BROKER;
@@ -155,8 +181,81 @@ void loadProvisioningFromNVS() {
     if (runtimeBackendPort == 0)          runtimeBackendPort = BACKEND_PORT;
     if (runtimeDeviceID.length() == 0)    runtimeDeviceID = DEVICE_ID;
     if (runtimeTenantID.length() == 0)    runtimeTenantID = TENANT_ID;
+    if (runtimeUseMTLS)                   runtimeUseTLS = true;
 
-    isProvisioned = (runtimeAuthToken.length() > 0);
+    isProvisioned = (runtimeAuthToken.length() > 0) ||
+                    (runtimeClientCertPEM.length() > 0 && runtimePrivKeyPEM.length() > 0);
+}
+
+void configureTLSClient(WiFiClientSecure& tlsClient) {
+    if (runtimeCaCertPEM.length() > 0) {
+        tlsClient.setCACert(runtimeCaCertPEM.c_str());
+    } else {
+        // Note: Set TLS_ROOT_CA_PEM in config.h or provision via CA endpoint for strict server cert pinning
+        tlsClient.setInsecure();
+    }
+    if (runtimeClientCertPEM.length() > 0 && runtimePrivKeyPEM.length() > 0) {
+        tlsClient.setCertificate(runtimeClientCertPEM.c_str());
+        tlsClient.setPrivateKey(runtimePrivKeyPEM.c_str());
+    }
+}
+
+bool generateECDSAKeyAndCSR(const String& commonName, String& outKeyPEM, String& outCSRPEM) {
+    mbedtls_pk_context key;
+    mbedtls_x509write_csr req;
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context ctr_drbg;
+
+    mbedtls_pk_init(&key);
+    mbedtls_x509write_csr_init(&req);
+    mbedtls_entropy_init(&entropy);
+    mbedtls_ctr_drbg_init(&ctr_drbg);
+
+    bool ok = false;
+    const char* pers = "iot_esp32_csr";
+    unsigned char keyBuf[1024];
+    unsigned char csrBuf[2048];
+    memset(keyBuf, 0, sizeof(keyBuf));
+    memset(csrBuf, 0, sizeof(csrBuf));
+
+    if (mbedtls_ctr_drbg_seed(&ctr_drbg, mbedtls_entropy_func, &entropy,
+                              (const unsigned char*)pers, strlen(pers)) != 0) {
+        goto cleanup;
+    }
+    if (mbedtls_pk_setup(&key, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) != 0) {
+        goto cleanup;
+    }
+    if (mbedtls_ecp_gen_key(MBEDTLS_ECP_DP_SECP256R1, mbedtls_pk_ec(key),
+                            mbedtls_ctr_drbg_random, &ctr_drbg) != 0) {
+        goto cleanup;
+    }
+    if (mbedtls_pk_write_key_pem(&key, keyBuf, sizeof(keyBuf)) != 0) {
+        goto cleanup;
+    }
+
+    mbedtls_x509write_csr_set_md_alg(&req, MBEDTLS_MD_SHA256);
+    mbedtls_x509write_csr_set_key(&req, &key);
+    {
+        String subj = "CN=" + commonName;
+        if (mbedtls_x509write_csr_set_subject_name(&req, subj.c_str()) != 0) {
+            goto cleanup;
+        }
+    }
+    if (mbedtls_x509write_csr_pem(&req, csrBuf, sizeof(csrBuf),
+                                  mbedtls_ctr_drbg_random, &ctr_drbg) != 0) {
+        goto cleanup;
+    }
+
+    outKeyPEM = String((const char*)keyBuf);
+    outCSRPEM = String((const char*)csrBuf);
+    ok = true;
+
+cleanup:
+    mbedtls_x509write_csr_free(&req);
+    mbedtls_pk_free(&key);
+    mbedtls_ctr_drbg_free(&ctr_drbg);
+    mbedtls_entropy_free(&entropy);
+    return ok;
 }
 
 void clearProvisioningNVS() {
@@ -184,7 +283,7 @@ bool needsCaptivePortalSetup() {
     if (runtimeWifiSSID.length() == 0 || runtimeWifiSSID == "YOUR_WIFI_SSID") {
         return true;
     }
-    if (runtimeAuthToken.length() == 0 && runtimeClaimToken.length() == 0) {
+    if (!isProvisioned && runtimeClaimToken.length() == 0) {
         return true;
     }
     return false;
@@ -235,6 +334,10 @@ String buildPortalPage() {
     html += htmlEscape(runtimeClaimToken) + F("' placeholder='prov_...'>");
     html += F("<label>Device Name (optional)</label><input name='device_name' value='");
     html += htmlEscape(runtimeDeviceName) + F("' placeholder='Cold Room Sensor 01'>");
+    html += F("<label style='display:flex;align-items:center;gap:8px;text-transform:none;margin-top:12px'>"
+              "<input style='width:auto' type='checkbox' name='use_mtls' value='1'");
+    if (runtimeUseMTLS) html += F(" checked");
+    html += F("> Use X.509 mTLS Certificate Provisioning (ECDSA CSR)</label>");
     html += F("<details><summary>Manual Credentials (if not using Claim Token)</summary>"
               "<label>Device ID</label><input name='device_id' placeholder='esp32-dht22-01'>"
               "<label>Tenant ID</label><input name='tenant_id' placeholder='a0000000-...'>"
@@ -280,10 +383,11 @@ void startCaptivePortal() {
         String dId       = portalServer.arg("device_id");
         String tId       = portalServer.arg("tenant_id");
         String aTok      = portalServer.arg("auth_token");
+        bool   useMTLS   = portalServer.hasArg("use_mtls");
 
         ssid.trim(); host.trim(); cTok.trim(); dName.trim(); dId.trim(); tId.trim(); aTok.trim();
-        if (bPort == 0) bPort = 8080;
-        if (mPort == 0) mPort = 1883;
+        if (bPort == 0) bPort = useMTLS ? 443 : 8080;
+        if (mPort == 0) mPort = useMTLS ? 8883 : 1883;
 
         if (ssid.length() == 0 || host.length() == 0 || (cTok.length() == 0 && aTok.length() == 0)) {
             portalServer.send(400, "text/html", "<h3>Missing required Wi-Fi SSID, Server Host, or Claim/Auth Token.</h3><a href='/'>Go Back</a>");
@@ -299,6 +403,8 @@ void startCaptivePortal() {
         prefs.putUInt("mqtt_port", mPort);
         prefs.putString("claim_token", cTok);
         prefs.putString("device_name", dName);
+        prefs.putBool("use_mtls", useMTLS);
+        prefs.putBool("use_tls", useMTLS);
         if (dId.length() > 0) prefs.putString("device_id", dId);
         if (tId.length() > 0) prefs.putString("tenant_id", tId);
         if (aTok.length() > 0) {
@@ -307,6 +413,8 @@ void startCaptivePortal() {
         } else {
             prefs.putString("auth_token", "");
         }
+        prefs.putString("priv_key_pem", "");
+        prefs.putString("client_cert_pem", "");
         prefs.end();
 
         portalServer.send(200, "text/html",
@@ -351,8 +459,14 @@ bool provisionViaClaimToken() {
     }
 
     HTTPClient http;
-    String claimUrl = String("http://") + runtimeBackendHost + ":" + String(runtimeBackendPort) + "/api/v1/devices/claim";
-    http.begin(claimUrl);
+    String scheme = runtimeUseTLS ? "https://" : "http://";
+    String claimUrl = scheme + runtimeBackendHost + ":" + String(runtimeBackendPort) + "/api/v1/devices/claim";
+    if (runtimeUseTLS) {
+        configureTLSClient(espSecureClient);
+        http.begin(espSecureClient, claimUrl);
+    } else {
+        http.begin(claimUrl);
+    }
     http.addHeader("Content-Type", "application/json");
 
     JsonDocument reqDoc;
@@ -364,43 +478,74 @@ bool provisionViaClaimToken() {
     reqDoc["device_type"]      = "ESP32 + DHT22";
     reqDoc["firmware_version"] = FIRMWARE_VERSION;
 
+    String generatedPrivKey;
+    String generatedCSR;
+    if (runtimeUseMTLS) {
+        String cnHint = runtimeDeviceID.length() > 0 ? runtimeDeviceID : WiFi.macAddress();
+        if (!generateECDSAKeyAndCSR(cnHint, generatedPrivKey, generatedCSR)) {
+            Serial.println("[PROVISION] Failed generating on-chip ECDSA keypair/CSR!");
+            http.end();
+            return false;
+        }
+        reqDoc["csr_pem"] = generatedCSR;
+        Serial.println("[PROVISION] Generated on-chip ECDSA P-256 keypair and CSR for mTLS onboarding.");
+    }
+
     String reqBody;
     serializeJson(reqDoc, reqBody);
 
-    Serial.printf("[PROVISION] Claiming device at %s (MAC: %s)...\n", claimUrl.c_str(), WiFi.macAddress().c_str());
+    Serial.printf("[PROVISION] Claiming device at %s (MAC: %s, mTLS: %s)...\n",
+                  claimUrl.c_str(), WiFi.macAddress().c_str(), runtimeUseMTLS ? "ON" : "OFF");
     int code = http.POST(reqBody);
     if (code >= 200 && code < 300) {
         String respStr = http.getString();
         JsonDocument respDoc;
         if (!deserializeJson(respDoc, respStr)) {
-            const char* tId  = respDoc["tenant_id"] | "";
-            const char* dId  = respDoc["device_id"] | "";
-            const char* aTok = respDoc["auth_token"] | "";
-            if (strlen(dId) > 0 && strlen(aTok) > 0) {
-                runtimeTenantID  = tId;
-                runtimeDeviceID  = dId;
-                runtimeAuthToken = aTok;
+            const char* tId      = respDoc["tenant_id"] | "";
+            const char* dId      = respDoc["device_id"] | "";
+            const char* aTok     = respDoc["auth_token"] | "";
+            const char* certPem  = respDoc["certificate_pem"] | "";
+            const char* caPem    = respDoc["ca_certificate_pem"] | "";
+
+            bool gotMTLS = (strlen(dId) > 0 && strlen(certPem) > 0 && generatedPrivKey.length() > 0);
+            bool gotTok  = (strlen(dId) > 0 && strlen(aTok) > 0);
+
+            if (gotMTLS || gotTok) {
+                runtimeTenantID   = tId;
+                runtimeDeviceID   = dId;
+                runtimeAuthToken  = aTok;
                 runtimeClaimToken = "";
+                if (gotMTLS) {
+                    runtimePrivKeyPEM    = generatedPrivKey;
+                    runtimeClientCertPEM = certPem;
+                    if (strlen(caPem) > 0) {
+                        runtimeCaCertPEM = caPem;
+                    }
+                    configureTLSClient(espSecureClient);
+                    mqttClient.setClient(espSecureClient);
+                }
 
                 prefs.begin("iot_prov", false);
                 prefs.putString("tenant_id", runtimeTenantID);
                 prefs.putString("device_id", runtimeDeviceID);
                 prefs.putString("auth_token", runtimeAuthToken);
+                prefs.putString("priv_key_pem", runtimePrivKeyPEM);
+                prefs.putString("client_cert_pem", runtimeClientCertPEM);
+                prefs.putString("ca_cert_pem", runtimeCaCertPEM);
                 prefs.putString("claim_token", "");
                 prefs.end();
 
                 isProvisioned = true;
                 rebuildTopics();
-                Serial.printf("[PROVISION] Success! Claimed device_id='%s' in tenant='%s'\n",
-                              runtimeDeviceID.c_str(), runtimeTenantID.c_str());
+                Serial.printf("[PROVISION] Success! Claimed device_id='%s' in tenant='%s' (mode: %s)\n",
+                              runtimeDeviceID.c_str(), runtimeTenantID.c_str(), gotMTLS ? "mTLS X.509" : "token");
                 http.end();
                 return true;
             }
         }
     } else {
         Serial.printf("[PROVISION] Claim failed (HTTP %d): %s\n", code, http.getString().c_str());
-        if (code == 401 || code == 400) {
-            // Invalid or expired claim token: reopen captive portal so operator can enter a fresh token
+        if (code == 401 || code == 400 || code == 403) {
             prefs.begin("iot_prov", false);
             prefs.putString("claim_token", "");
             prefs.end();
@@ -471,6 +616,10 @@ void setup() {
         return;
     }
 
+    if (runtimeUseTLS || (runtimeClientCertPEM.length() > 0 && runtimePrivKeyPEM.length() > 0)) {
+        configureTLSClient(espSecureClient);
+        mqttClient.setClient(espSecureClient);
+    }
     mqttClient.setServer(runtimeMqttBroker.c_str(), runtimeMqttPort);
     mqttClient.setCallback(onMqttMessage);
     mqttClient.setBufferSize(768);
@@ -579,12 +728,16 @@ void maintainMQTTConnection() {
                       runtimeMqttBroker.c_str(), runtimeMqttPort, runtimeDeviceID.c_str(), mqttBackoffMs);
 
         bool connected = false;
-        if (strlen(MQTT_USER) > 0) {
-            connected = mqttClient.connect(runtimeDeviceID.c_str(), MQTT_USER, MQTT_PASSWORD,
+        String mqttUsername = runtimeTenantID + ":" + runtimeDeviceID;
+        if (runtimeClientCertPEM.length() > 0 && runtimePrivKeyPEM.length() > 0) {
+            // mTLS mode: Mosquitto use_identity_as_username maps cert CN (<tenant>:<device>)
+            connected = mqttClient.connect(mqttUsername.c_str(), nullptr, nullptr,
                                            statusTopic, 1, true, "offline");
         } else if (runtimeAuthToken.length() > 0) {
-            String mqttUsername = runtimeTenantID + ":" + runtimeDeviceID;
             connected = mqttClient.connect(mqttUsername.c_str(), mqttUsername.c_str(), runtimeAuthToken.c_str(),
+                                           statusTopic, 1, true, "offline");
+        } else if (strlen(MQTT_USER) > 0) {
+            connected = mqttClient.connect(runtimeDeviceID.c_str(), MQTT_USER, MQTT_PASSWORD,
                                            statusTopic, 1, true, "offline");
         } else {
             connected = mqttClient.connect(runtimeDeviceID.c_str(), nullptr, nullptr,
@@ -709,8 +862,15 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
             if (runtimeAuthToken.length() > 0 && authOtaUrl.indexOf("device_token=") == -1) {
                 authOtaUrl += (authOtaUrl.indexOf('?') == -1 ? "?device_token=" : "&device_token=") + runtimeAuthToken;
             }
-            WiFiClient updateClient;
-            t_httpUpdate_return ret = httpUpdate.update(updateClient, authOtaUrl);
+            t_httpUpdate_return ret;
+            if (authOtaUrl.startsWith("https://") || (runtimeClientCertPEM.length() > 0 && runtimePrivKeyPEM.length() > 0)) {
+                WiFiClientSecure otaTLSClient;
+                configureTLSClient(otaTLSClient);
+                ret = httpUpdate.update(otaTLSClient, authOtaUrl);
+            } else {
+                WiFiClient updateClient;
+                ret = httpUpdate.update(updateClient, authOtaUrl);
+            }
 
             switch (ret) {
                 case HTTP_UPDATE_FAILED:
@@ -785,8 +945,14 @@ void publishTelemetry() {
         }
     } else if (WiFi.status() == WL_CONNECTED) {
         HTTPClient http;
-        String backendUrl = String("http://") + runtimeBackendHost + ":" + String(runtimeBackendPort) + "/api/v1/devices/" + runtimeDeviceID + "/telemetry";
-        http.begin(backendUrl);
+        String scheme = runtimeUseTLS ? "https://" : "http://";
+        String backendUrl = scheme + runtimeBackendHost + ":" + String(runtimeBackendPort) + "/api/v1/devices/" + runtimeDeviceID + "/telemetry";
+        if (runtimeUseTLS) {
+            configureTLSClient(espSecureClient);
+            http.begin(espSecureClient, backendUrl);
+        } else {
+            http.begin(backendUrl);
+        }
         http.addHeader("Content-Type", "application/json");
         if (runtimeAuthToken.length() > 0) {
             http.addHeader("X-Device-Token", runtimeAuthToken);

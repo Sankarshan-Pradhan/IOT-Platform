@@ -647,6 +647,92 @@ export async function deleteProvisioningToken(tokenId) {
   return await res.json();
 }
 
+export async function fetchProvisioningConfig() {
+  try {
+    const res = await fetch(`${API_BASE_URL}/api/v1/provisioning/config`, {
+      headers: getAuthHeaders(),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    return null;
+  }
+}
+
+export function getDeviceCACertDownloadUrl() {
+  return `${API_BASE_URL}/api/v1/provisioning/ca.crt`;
+}
+
+export async function fetchDeviceCertificates(deviceId, tenantId = '') {
+  const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+  const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/certificates${query}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Failed loading certificates (HTTP ${res.status})`);
+  }
+  const data = await res.json();
+  return data.certificates || [];
+}
+
+export async function revokeDeviceCertificate(deviceId, serial, tenantId = '', reason = '') {
+  const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+  const res = await fetch(
+    `${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/certificates/${encodeURIComponent(serial)}/revoke${query}`,
+    {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ reason }),
+    }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Failed revoking certificate (HTTP ${res.status})`);
+  }
+  return await res.json();
+}
+
+export async function revokeDeviceAccess(deviceId, tenantId = '', reason = '') {
+  const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+  const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/revoke${query}`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ reason }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Failed revoking device (HTTP ${res.status})`);
+  }
+  return await res.json();
+}
+
+export async function restoreDeviceAccess(deviceId, tenantId = '') {
+  const query = tenantId ? `?tenant_id=${encodeURIComponent(tenantId)}` : '';
+  const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/restore${query}`, {
+    method: 'POST',
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Failed restoring device (HTTP ${res.status})`);
+  }
+  return await res.json();
+}
+
+export async function fetchProvisioningAuditLogs(tenantId = '', deviceId = '') {
+  const params = new URLSearchParams();
+  if (tenantId) params.set('tenant_id', tenantId);
+  if (deviceId) params.set('device_id', deviceId);
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const res = await fetch(`${API_BASE_URL}/api/v1/provisioning/audit${qs}`, {
+    headers: getAuthHeaders(),
+  });
+  if (!res.ok) return [];
+  const data = await res.json();
+  return data.events || [];
+}
+
 export async function triggerDeviceOTA(deviceId, otaData) {
   const res = await fetch(`${API_BASE_URL}/api/v1/devices/${encodeURIComponent(deviceId)}/ota`, {
     method: 'POST',

@@ -35,6 +35,7 @@ type MQTTService struct {
 	client        paho.Client
 	processor     IngestionProcessor
 	dynsecEnabled bool
+	onConnect     func()
 }
 
 // LoadMQTTTLSConfig constructs a TLS 1.2+ configuration for MQTTS broker connections.
@@ -122,6 +123,9 @@ func NewMQTTServiceWithTLS(brokerURL, clientID, username, password string, dynse
 	opts.OnConnect = func(c paho.Client) {
 		log.Printf("[MQTT] Connected to broker: %s", brokerURL)
 		svc.subscribe()
+		if svc.onConnect != nil {
+			go svc.onConnect()
+		}
 	}
 
 	opts.OnConnectionLost = func(c paho.Client, err error) {
@@ -130,6 +134,11 @@ func NewMQTTServiceWithTLS(brokerURL, clientID, username, password string, dynse
 
 	svc.client = paho.NewClient(opts)
 	return svc
+}
+
+// SetOnConnectCallback registers a hook invoked asynchronously whenever the MQTT client connects/reconnects.
+func (s *MQTTService) SetOnConnectCallback(cb func()) {
+	s.onConnect = cb
 }
 
 func (s *MQTTService) IsConnected() bool {
@@ -200,6 +209,17 @@ func MQTTDeviceRole(tenantID, deviceID string) string {
 	return "devrole-" + tenantID + "-" + deviceID
 }
 
+func buildDeviceRoleACLs(prefix string) []map[string]interface{} {
+	return []map[string]interface{}{
+		{"acltype": "publishClientSend", "topic": prefix + "/telemetry", "allow": true},
+		{"acltype": "publishClientSend", "topic": prefix + "/status", "allow": true},
+		{"acltype": "publishClientSend", "topic": prefix + "/command_ack", "allow": true},
+		{"acltype": "subscribeLiteral", "topic": prefix + "/commands", "allow": true},
+		{"acltype": "unsubscribeLiteral", "topic": prefix + "/commands", "allow": true},
+		{"acltype": "publishClientReceive", "topic": prefix + "/commands", "allow": true},
+	}
+}
+
 // BuildDynSecProvisionPayload constructs the Mosquitto Dynamic Security JSON batch creating/updating
 // the device client credentials and strict per-tenant/per-device topic ACLs.
 func BuildDynSecProvisionPayload(tenantID, deviceID, authToken string) ([]byte, error) {
@@ -209,20 +229,19 @@ func BuildDynSecProvisionPayload(tenantID, deviceID, authToken string) ([]byte, 
 	username := MQTTDeviceUsername(tenantID, deviceID)
 	roleName := MQTTDeviceRole(tenantID, deviceID)
 	prefix := fmt.Sprintf("tenants/%s/devices/%s", tenantID, deviceID)
+	acls := buildDeviceRoleACLs(prefix)
 
 	payload := map[string]interface{}{
 		"commands": []map[string]interface{}{
 			{
 				"command":  "createRole",
 				"rolename": roleName,
-				"acls": []map[string]interface{}{
-					{"acltype": "publishClientSend", "topic": prefix + "/telemetry", "allow": true},
-					{"acltype": "publishClientSend", "topic": prefix + "/status", "allow": true},
-					{"acltype": "publishClientSend", "topic": prefix + "/command_ack", "allow": true},
-					{"acltype": "subscribeLiteral", "topic": prefix + "/commands", "allow": true},
-					{"acltype": "unsubscribeLiteral", "topic": prefix + "/commands", "allow": true},
-					{"acltype": "publishClientReceive", "topic": prefix + "/commands", "allow": true},
-				},
+				"acls":     acls,
+			},
+			{
+				"command":  "modifyRole",
+				"rolename": roleName,
+				"acls":     acls,
 			},
 			{
 				"command":  "createClient",
@@ -243,9 +262,78 @@ func BuildDynSecProvisionPayload(tenantID, deviceID, authToken string) ([]byte, 
 				"rolename": roleName,
 				"priority": 1,
 			},
+			{
+				"command":  "enableClient",
+				"username": username,
+			},
 		},
 	}
 	return json.Marshal(payload)
+}
+
+// BuildDynSecMTLSProvisionPayload constructs the Mosquitto Dynamic Security batch for certificate-authenticated (mTLS)
+// devices using use_identity_as_username=true (no static password is registered for the client).
+func BuildDynSecMTLSProvisionPayload(tenantID, deviceID string) ([]byte, error) {
+	if tenantID == "" {
+		tenantID = "a0000000-0000-0000-0000-000000000001"
+	}
+	username := MQTTDeviceUsername(tenantID, deviceID)
+	roleName := MQTTDeviceRole(tenantID, deviceID)
+	prefix := fmt.Sprintf("tenants/%s/devices/%s", tenantID, deviceID)
+	acls := buildDeviceRoleACLs(prefix)
+
+	payload := map[string]interface{}{
+		"commands": []map[string]interface{}{
+			{
+				"command":  "createRole",
+				"rolename": roleName,
+				"acls":     acls,
+			},
+			{
+				"command":  "modifyRole",
+				"rolename": roleName,
+				"acls":     acls,
+			},
+			{
+				"command":  "createClient",
+				"username": username,
+				"roles": []map[string]interface{}{
+					{"rolename": roleName, "priority": 1},
+				},
+			},
+			{
+				"command":  "addClientRole",
+				"username": username,
+				"rolename": roleName,
+				"priority": 1,
+			},
+			{
+				"command":  "enableClient",
+				"username": username,
+			},
+		},
+	}
+	return json.Marshal(payload)
+}
+
+// BuildDynSecDisablePayload constructs the Mosquitto Dynamic Security command to suspend a device without deleting its record.
+func BuildDynSecDisablePayload(tenantID, deviceID string) ([]byte, error) {
+	username := MQTTDeviceUsername(tenantID, deviceID)
+	return json.Marshal(map[string]interface{}{
+		"commands": []map[string]interface{}{
+			{"command": "disableClient", "username": username},
+		},
+	})
+}
+
+// BuildDynSecEnablePayload constructs the Mosquitto Dynamic Security command to restore a suspended device.
+func BuildDynSecEnablePayload(tenantID, deviceID string) ([]byte, error) {
+	username := MQTTDeviceUsername(tenantID, deviceID)
+	return json.Marshal(map[string]interface{}{
+		"commands": []map[string]interface{}{
+			{"command": "enableClient", "username": username},
+		},
+	})
 }
 
 // BuildDynSecRevokePayload constructs the Mosquitto Dynamic Security JSON batch to delete a device's client & role.
@@ -261,32 +349,76 @@ func BuildDynSecRevokePayload(tenantID, deviceID string) ([]byte, error) {
 	return json.Marshal(payload)
 }
 
-// SyncDeviceCredentials pushes per-device MQTT credentials and topic ACLs to Mosquitto Dynamic Security.
-func (s *MQTTService) SyncDeviceCredentials(tenantID, deviceID, authToken string) error {
-	if !s.dynsecEnabled || s.client == nil || !s.client.IsConnected() || authToken == "" {
+func (s *MQTTService) publishDynSec(payload []byte) error {
+	if !s.dynsecEnabled {
 		return nil
 	}
-	payload, err := BuildDynSecProvisionPayload(tenantID, deviceID, authToken)
-	if err != nil {
-		return err
+	if s.client == nil || !s.client.IsConnected() {
+		return fmt.Errorf("mqtt broker not connected for dynamic security sync")
 	}
 	tok := s.client.Publish("$CONTROL/dynamic-security/v1", 1, false, payload)
 	tok.Wait()
 	return tok.Error()
 }
 
+// SyncDeviceCredentials pushes per-device MQTT credentials and topic ACLs to Mosquitto Dynamic Security.
+func (s *MQTTService) SyncDeviceCredentials(tenantID, deviceID, authToken string) error {
+	if !s.dynsecEnabled || authToken == "" {
+		return nil
+	}
+	payload, err := BuildDynSecProvisionPayload(tenantID, deviceID, authToken)
+	if err != nil {
+		return err
+	}
+	return s.publishDynSec(payload)
+}
+
+// SyncDeviceMTLSClient pushes a passwordless mTLS client identity (<tenant_id>:<device_id>) and topic ACLs to DynSec.
+func (s *MQTTService) SyncDeviceMTLSClient(tenantID, deviceID string) error {
+	if !s.dynsecEnabled {
+		return nil
+	}
+	payload, err := BuildDynSecMTLSProvisionPayload(tenantID, deviceID)
+	if err != nil {
+		return err
+	}
+	return s.publishDynSec(payload)
+}
+
+// DisableDeviceCredentials suspends a device's MQTT client in DynSec without deleting historical data.
+func (s *MQTTService) DisableDeviceCredentials(tenantID, deviceID string) error {
+	if !s.dynsecEnabled {
+		return nil
+	}
+	payload, err := BuildDynSecDisablePayload(tenantID, deviceID)
+	if err != nil {
+		return err
+	}
+	return s.publishDynSec(payload)
+}
+
+// EnableDeviceCredentials re-enables a suspended device's MQTT client in DynSec.
+func (s *MQTTService) EnableDeviceCredentials(tenantID, deviceID string) error {
+	if !s.dynsecEnabled {
+		return nil
+	}
+	payload, err := BuildDynSecEnablePayload(tenantID, deviceID)
+	if err != nil {
+		return err
+	}
+	return s.publishDynSec(payload)
+}
+
 // RevokeDeviceCredentials removes a device's MQTT client & ACL role from Mosquitto Dynamic Security.
 func (s *MQTTService) RevokeDeviceCredentials(tenantID, deviceID string) error {
-	if !s.dynsecEnabled || s.client == nil || !s.client.IsConnected() {
+	if !s.dynsecEnabled {
 		return nil
 	}
 	payload, err := BuildDynSecRevokePayload(tenantID, deviceID)
 	if err != nil {
 		return err
 	}
-	tok := s.client.Publish("$CONTROL/dynamic-security/v1", 1, false, payload)
-	tok.Wait()
-	return tok.Error()
+	return s.publishDynSec(payload)
 }
 
 func (s *MQTTService) subscribe() {

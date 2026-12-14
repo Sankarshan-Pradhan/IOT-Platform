@@ -60,7 +60,10 @@ wheels/
 infra/pgdata/
 infra/mosquitto/data/
 infra/mosquitto/log/
+infra/certs/
 infra/fcm/*.json
+data/
+backend/data/
 *.sqlite3
 
 # IDEs & Editors

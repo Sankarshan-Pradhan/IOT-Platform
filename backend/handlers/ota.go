@@ -90,9 +90,9 @@ func (h *APIHandler) findDeviceByToken(rawToken string) *models.Device {
 	if h.isDBReady() {
 		var d models.Device
 		err := h.DB.QueryRow(`
-			SELECT device_id, COALESCE(tenant_id::text, ''), COALESCE(name, '')
-			FROM devices WHERE auth_token_hash = $1 LIMIT 1
-		`, tokHash).Scan(&d.DeviceID, &d.TenantID, &d.Name)
+			SELECT device_id, COALESCE(tenant_id::text, ''), COALESCE(name, ''), status
+			FROM devices WHERE auth_token_hash = $1 AND revoked_at IS NULL AND status != 'revoked' LIMIT 1
+		`, tokHash).Scan(&d.DeviceID, &d.TenantID, &d.Name, &d.Status)
 		if err == nil {
 			return &d
 		}
@@ -100,6 +100,9 @@ func (h *APIHandler) findDeviceByToken(rawToken string) *models.Device {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for _, d := range h.memDevices {
+		if d.RevokedAt != nil || strings.EqualFold(d.Status, "revoked") {
+			continue
+		}
 		if d.AuthTokenHash != "" && hmac.Equal([]byte(d.AuthTokenHash), []byte(tokHash)) {
 			copyDev := d
 			return &copyDev
@@ -293,14 +296,22 @@ func (h *APIHandler) GetFirmwareBinary(w http.ResponseWriter, r *http.Request) {
 	caller := h.getCaller(r)
 	var authDevice *models.Device
 	if caller == nil {
-		devTok := h.extractDeviceToken(r)
-		if devTok == "" {
-			devTok = strings.TrimSpace(r.URL.Query().Get("token"))
+		if certDev, certCode, certMsg, usedCert := h.authenticateDeviceCertRequest(r, "", ""); usedCert {
+			if certCode != http.StatusOK {
+				writeError(w, certCode, certMsg)
+				return
+			}
+			authDevice = certDev
+		} else {
+			devTok := h.extractDeviceToken(r)
+			if devTok == "" {
+				devTok = strings.TrimSpace(r.URL.Query().Get("token"))
+			}
+			authDevice = h.findDeviceByToken(devTok)
 		}
-		authDevice = h.findDeviceByToken(devTok)
 	}
 	if caller == nil && authDevice == nil {
-		writeError(w, http.StatusUnauthorized, "Unauthorized: valid operator JWT or device auth token required to download firmware")
+		writeError(w, http.StatusUnauthorized, "Unauthorized: valid operator JWT, device auth token, or mTLS certificate required to download firmware")
 		return
 	}
 
@@ -412,6 +423,10 @@ func (h *APIHandler) TriggerDeviceOTA(w http.ResponseWriter, r *http.Request) {
 	dev, code, msg := h.resolveDeviceForCaller(caller, tenantHint, id)
 	if code != http.StatusOK {
 		writeError(w, code, msg)
+		return
+	}
+	if dev.RevokedAt != nil || strings.EqualFold(dev.Status, "revoked") {
+		writeError(w, http.StatusForbidden, "Forbidden: cannot dispatch OTA to a revoked device")
 		return
 	}
 

@@ -298,6 +298,26 @@ func TestBuildDynSecProvisionAndRevokePayloads(t *testing.T) {
 	if !strings.Contains(revStr, `"command":"deleteClient"`) || !strings.Contains(revStr, `"command":"deleteRole"`) {
 		t.Errorf("expected deleteClient and deleteRole in revoke payload, got %s", revStr)
 	}
+
+	mtlsBytes, err := BuildDynSecMTLSProvisionPayload("t-111", "esp32-mtls-01")
+	if err != nil {
+		t.Fatalf("BuildDynSecMTLSProvisionPayload failed: %v", err)
+	}
+	mtlsStr := string(mtlsBytes)
+	if !strings.Contains(mtlsStr, `"username":"t-111:esp32-mtls-01"`) {
+		t.Errorf("expected mTLS username in dynsec payload, got %s", mtlsStr)
+	}
+	if strings.Contains(mtlsStr, `"password"`) {
+		t.Errorf("expected passwordless client in mTLS dynsec payload, got %s", mtlsStr)
+	}
+	if !strings.Contains(mtlsStr, `"command":"modifyRole"`) || !strings.Contains(mtlsStr, `"command":"enableClient"`) {
+		t.Errorf("expected modifyRole and enableClient in mTLS dynsec payload, got %s", mtlsStr)
+	}
+
+	disBytes, err := BuildDynSecDisablePayload("t-111", "esp32-mtls-01")
+	if err != nil || !strings.Contains(string(disBytes), `"command":"disableClient"`) {
+		t.Errorf("expected disableClient in disable payload, got %s (err=%v)", string(disBytes), err)
+	}
 }
 
 func TestMQTTAuthenticatedIngestionAndTenantAck(t *testing.T) {

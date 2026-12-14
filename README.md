@@ -10,7 +10,7 @@
 [![ESP32](https://img.shields.io/badge/Firmware-ESP32_+_DHT22-E7352C?style=flat&logo=espressif)](https://espressif.com)
 [![Docker](https://img.shields.io/badge/Docker-Compose_Ready-2496ED?style=flat&logo=docker)](https://docker.com)
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind-v3-38B2AC?style=flat&logo=tailwind-css)](https://tailwindcss.com)
-[![Tests](https://img.shields.io/badge/Unit_Tests-50_Passing-success?style=flat&logo=go)](https://golang.org)
+[![Tests](https://img.shields.io/badge/Unit_Tests-58_Passing-success?style=flat&logo=go)](https://golang.org)
 
 A high-performance, enterprise-grade multi-tenant IoT platform designed for high-throughput time-series telemetry ingestion, distributed Redis L1 caching, zero-latency SSE streaming, Google Firebase Cloud Messaging (FCM) mobile push alerts, two-way hardware actuation, auto-scaling radial gauges, TimescaleDB continuous aggregates, data exports, remote OTA firmware updates, and single-command containerization.
 
@@ -23,7 +23,7 @@ If you are new to the platform or exploring specific subsystems, each component 
 | Subsystem / Module | Deep-Dive Documentation | Key Topics Covered |
 | :--- | :--- | :--- |
 | **📖 Complete User Guide** | **[`USER_GUIDE.md`](./USER_GUIDE.md)** | Step-by-step walkthrough for end users: Docker/local setup, workspaces, channels, claim tokens, ESP32/simulator onboarding, Live Dashboard, OTA updates, alerts & troubleshooting. |
-| **⚙️ Backend API & Ingestion** | **[`backend/README.md`](./backend/README.md)** | Go 1.24 REST API, Paho MQTT subscriber, Mosquitto DynSec provisioning, tenant-scoped SSE, Redis L1 cache, BOLA security, and 50 unit tests. |
+| **⚙️ Backend API & Ingestion** | **[`backend/README.md`](./backend/README.md)** | Go 1.24 REST API, Paho MQTT subscriber, Mosquitto DynSec provisioning, internal Device CA / mTLS CSR onboarding, tenant-scoped SSE, Redis L1 cache, BOLA security, and unit tests. |
 | **📊 Frontend Dashboard** | **[`frontend/README.md`](./frontend/README.md)** | React 18 + Vite 6 UI, Operator Cockpit, auto-scaling radial gauges, Chart.js trends, FCM push manager, and Nginx reverse proxy. |
 | **📡 Edge Firmware (Root)** | **[`firmware/README.md`](./firmware/README.md)** | ESP32 + DHT22 architecture, 8s DHCP reconnect backoff, MQTT LWT status, two-way downlink actuation, and offline node simulator. |
 | **⚡ ESP32 PlatformIO Node** | **[`firmware/esp32-dht22/README.md`](./firmware/esp32-dht22/README.md)** | PlatformIO build setup, ArduinoJson 7 migration, compile-time `config.h` provisioning, and fail-safe dual-partition OTA. |
@@ -123,21 +123,26 @@ flowchart LR
 Click **Add Device** to open the 3-tab device modal (`AddDeviceModal.jsx`):
 
 - **Claim Token (Zero-Touch Onboarding — Recommended)**:
-  - Open the **Claim Token** tab, configure **Name Prefix**, **Device Type**, **Channel**, **Max Uses** (`1` for a single node or `>1` for multi-device fleets), and **Expires**, then click **Generate Claim Token**.
-  - Copy the generated bootstrap claim token (`prov_...`). Your ESP32 exchanges it once via `POST /api/v1/devices/claim` for permanent per-device credentials (`dev_tok_...`) persisted into flash memory (NVS).
+  - Open the **Claim Token** tab, configure **Name Prefix**, **Device Type**, **Channel**, **Max Uses** (`1` for a single node or `>1` for multi-device fleets), **Expires**, and optional security policies (**Require X.509 mTLS (CSR)** and **Allow Re-Claim by Same Hardware**), then click **Generate Claim Token**.
+  - Copy the generated bootstrap claim token (`prov_...`). Depending on `PROVISIONING_SECURITY_MODE` (`hybrid` default, `token_only`, or `mtls_strict`):
+    - **Token Mode**: The device exchanges `prov_...` via `POST /api/v1/devices/claim` for a permanent `auth_token` (`dev_tok_...`) persisted into NVS.
+    - **AWS-Style X.509 mTLS Mode (`csr_pem`)**: The device generates an on-chip ECDSA P-256 keypair + CSR (private key never leaves the node) and exchanges `prov_...` + `csr_pem` for a CA-signed client certificate (`CN = <tenant_id>:<device_id>`).
 - **Register New (Direct Registration)**:
   - Open the **Register New** tab, enter a **Device Identifier** (e.g. `esp32-dht22-01`) and **Device Display Name**, and click **Register Device**.
-  - Copy the **Device Auth Token** (`dev_tok_...`) and **MQTT Username** (`<tenant_id>:<device_id>`). You can also reveal, copy, or rotate any device's auth token later from **Clients / Devices** or **Live Dashboard → Edge Auth & OTA**.
+  - Copy the **Device Auth Token** (`dev_tok_...`) and **MQTT Username** (`<tenant_id>:<device_id>`). You can reveal, copy, or rotate tokens, inspect/revoke X.509 certificates, or quarantine/restore a device without deleting its telemetry from **Clients / Devices**.
 - **Existing (Channel Assignment)**:
   - On any channel card, click **Add Device**, pick an existing workspace sensor under the **Existing** tab, and click **Assign Device to Channel** (or click `x` on a channel badge to unlink).
 
-### Step 5: Connect Physical Hardware (ESP32 via PlatformIO)
+### Step 5: Connect Physical Hardware (ESP32 via PlatformIO) or Simulator
 1. Connect your ESP32 via USB and open `firmware/esp32-dht22` in **PlatformIO** (or use your own firmware targeting the platform's HTTP/MQTT/Claim protocol).
-2. Set `MQTT_BROKER` in `config.h` to your host machine's LAN IP (`192.168.x.x`).
+2. Set `MQTT_BROKER` in `config.h` to your host machine's LAN IP (`192.168.x.x`), and optionally enable `USE_TLS` / `USE_MTLS_PROVISIONING` for encrypted HTTPS/MQTTS + ECDSA CSR onboarding.
 3. Upload the firmware, then either:
-   - Connect to the ESP32 SoftAP **`IoT-Setup-XXXX`** (default pass: `iot-setup-2026`), open `http://192.168.4.1`, enter Wi-Fi + Server IP + your **Claim Token** (`prov_...`) or manual device token, and click **Save & Provision Device**; **or**
+   - Connect to the ESP32 SoftAP **`IoT-Setup-XXXX`** (default pass: `iot-setup-2026`), open `http://192.168.4.1`, enter Wi-Fi + Server IP + your **Claim Token** (`prov_...`) or manual device token (and optionally check **Use X.509 mTLS Certificate Provisioning**), and click **Save & Provision Device**; **or**
    - Hardcode `WIFI_SSID`, `WIFI_PASSWORD`, and `CLAIM_TOKEN` (or `DEVICE_ID`, `TENANT_ID`, `DEVICE_AUTH_TOKEN`) directly in `config.h`.
-4. Once provisioned, the ESP32 authenticates to Mosquitto using `<tenant_id>:<device_id>` and streams telemetry every 5s over Wi-Fi without needing USB.
+4. Once provisioned, the ESP32 authenticates to Mosquitto via `<tenant_id>:<device_id>` (token or mTLS client certificate) and streams telemetry every 5s over Wi-Fi without needing USB.
+5. **Simulator testing (no hardware needed):**
+   - Classic token claim: `go run firmware/tools/simulate_nodes.go -claim-token <prov_...>`
+   - AWS-style ECDSA CSR + mTLS claim: `go run firmware/tools/simulate_nodes.go -mtls -broker ssl://localhost:8883 -insecure -claim-token <prov_...>`
 
 ### Step 6: Live Telemetry Visualization
 - Navigate to **Live Dashboard**.
@@ -252,12 +257,18 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 - **Streaming Exporter:** [`backend/handlers/export.go`](backend/handlers/export.go) on `GET /api/v1/devices/{id}/telemetry/export`.
 - **Formats:** Download CSV or JSON formatted history straight from the chart toolbar.
 
-### 7. Zero-Touch Device Provisioning, Over-the-Air (OTA) Updates & MQTT ACLs
-- **Claim-Token Bootstrap Onboarding (`POST /api/v1/devices/claim`)**: Operators generate expiring, single-use or batch claim tokens (`prov_...`) in the UI; ESP32 boards connect via WPA2-protected SoftAP captive portal (`IoT-Setup-XXXX` → `http://192.168.4.1`), exchange their claim token + hardware MAC for permanent per-device credentials saved into NVS (`Preferences`), and prevent duplicate `device_id` hijacking (`409 Conflict`).
-- **Enforced Per-Device Authentication, Token Hashing & Owner Reveal**: HTTP ingestion (`POST /api/v1/devices/{id}/telemetry`, `/command_ack`) and OTA binary downloads (`GET /api/v1/ota/firmware/{file}`) validate `X-Device-Token` / `Authorization: Bearer` against SHA-256 `auth_token_hash` in PostgreSQL. List endpoints (`GET /api/v1/devices`) mask tokens, while AES-256-GCM encrypted token storage (`auth_token_enc`) lets authenticated workspace owners and admins reveal/copy tokens later via `GET /api/v1/devices/{id}/token` (or in **Clients / Devices** and **Edge Auth & OTA**), or rotate anytime via `POST /api/v1/devices/{id}/token`.
-- **Mosquitto Dynamic Security & Per-Tenant ACLs**: Anonymous MQTT is disabled (`allow_anonymous false`); the Go backend dynamically syncs `<tenant_id>:<device_id>` credentials and strict `tenants/<tenant_id>/devices/<device_id>/...` ACLs via `$CONTROL/dynamic-security/v1` on device create, claim, rotation, and deletion.
+### 7. Zero-Touch Device Provisioning (Switchable Token & AWS-Style mTLS CSR), OTA & MQTT ACLs
+- **Switchable Provisioning Security Mode (`PROVISIONING_SECURITY_MODE`)**:
+  - `hybrid` (default): Supports both classic `auth_token` onboarding and AWS IoT Core–style **X.509 mTLS (`CreateCertificateFromCsr`)** onboarding side-by-side.
+  - `token_only`: Instant rollback switch to classic `auth_token` provisioning only (disables CSR certificate issuance).
+  - `mtls_strict`: Enforces CSR-based mTLS certificates on `/api/v1/devices/claim` and disables silent same-hardware re-claiming by default.
+- **Internal ECDSA Device CA & CSR Signing (`backend/handlers/provisioning_ca.go`)**: Devices generate an ECDSA P-256 keypair + PKCS#10 CSR locally (on ESP32 via `mbedtls` or in `simulate_nodes.go`), keeping private keys off the server and network. `ClaimDevice` verifies the CSR signature, enforces `Subject.CommonName = <tenant_id>:<device_id>`, signs an X.509 client certificate (`DEVICE_CERT_TTL_DAYS`, default `90`), and tracks serials/fingerprints in `device_certificates`.
+- **Transactional Claim-Token Bootstrap (`POST /api/v1/devices/claim`)**: Operators generate expiring, single-use or batch claim tokens (`prov_...`) with optional `require_mtls` and `allow_reclaim` flags. Claims execute inside an atomic PostgreSQL transaction (`SELECT ... FOR UPDATE`), prevent duplicate `device_id` overwrites/hijacking (`409 Conflict`), honor `TRUSTED_PROXIES` for accurate client IP resolution, and enforce Redis-backed rate limiting.
+- **Certificate Renewal, CRL & Non-Destructive Quarantine**: Devices renew expiring certs via `POST /api/v1/devices/renew-cert`; operators can revoke individual certificates (`POST /api/v1/devices/{id}/certificates/{serial}/revoke`, updating `GET /api/v1/provisioning/crl.pem`) or quarantine/restore an entire device (`POST /api/v1/devices/{id}/revoke`, `/restore`) to block MQTT/HTTP/OTA access immediately while preserving historical telemetry and recording events in `provisioning_audit_logs`.
+- **Enforced Per-Device Authentication, Token Hashing & Dedicated Encryption Key**: HTTP ingestion (`POST /api/v1/devices/{id}/telemetry`, `/command_ack`) and OTA binary downloads (`GET /api/v1/ota/firmware/{file}`) accept verified mTLS client certs or validate `X-Device-Token` / `Authorization: Bearer` against SHA-256 `auth_token_hash`. Encrypted reveal tokens (`auth_token_enc`) support a dedicated `DEVICE_TOKEN_ENC_KEY` decoupled from `JWT_SECRET` (with legacy fallback decryption).
+- **Mosquitto Dynamic Security & Auto-Reconciliation**: Anonymous MQTT is disabled (`allow_anonymous false`); the Go backend syncs `<tenant_id>:<device_id>` credentials (or passwordless mTLS identities for `use_identity_as_username=true` via [`infra/mosquitto-mtls.conf.example`](infra/mosquitto-mtls.conf.example)) and strict `tenants/<tenant_id>/devices/<device_id>/...` ACLs via `$CONTROL/dynamic-security/v1`, automatically reconciling all devices on MQTT connect and DB startup.
 - **Persistent Firmware Storage & Integrity**: Dedicated Docker volume (`firmware_data:/app/data/firmware`) preserves uploaded `.bin` firmware packages with SHA-256 checksums (`checksum_sha`) included in OTA commands.
-- **Production Safety Guardrails**: Set `APP_ENV=production` with [`.env.example`](.env.example) and [`docker-compose.prod.yml`](docker-compose.prod.yml) to enforce non-default secrets, restricted `CORS_ALLOWED_ORIGINS`, graceful shutdown, and MQTTS (`8883`) TLS configuration.
+- **Production Safety Guardrails**: Set `APP_ENV=production` with [`.env.example`](.env.example), [`docker-compose.prod.yml`](docker-compose.prod.yml), [`infra/mosquitto-mtls.conf.example`](infra/mosquitto-mtls.conf.example), and [`frontend/nginx-mtls.conf.example`](frontend/nginx-mtls.conf.example) to enforce non-default secrets, restricted `CORS_ALLOWED_ORIGINS`, HTTPS/mTLS termination, and MQTTS (`8883`) TLS/mTLS configuration.
 
 ### 8. End-to-End Multi-Stage Containerization
 - **Backend:** `golang:1.24-alpine` → `alpine:3.20` with integrated healthchecks and persistent firmware volumes.
@@ -342,10 +353,19 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 | `POST` | `/api/v1/alarms/{id}/acknowledge` | Protected | Acknowledge active alarm |
 | `POST` | `/api/v1/alarms/{id}/resolve` | Protected | Manually resolve active alarm |
 | `DELETE` | `/api/v1/alarms/{id}` | Protected | Delete alarm record |
-| `POST` | `/api/v1/devices/provision-tokens` | Protected | Generate single-use or batch claim token (`prov_...`) |
+| `POST` | `/api/v1/devices/provision-tokens` | Protected | Generate single-use or batch claim token (`prov_...`, supports `require_mtls` & `allow_reclaim`) |
 | `GET` | `/api/v1/devices/provision-tokens` | Protected (Scoped) | List active provisioning claim tokens |
 | `DELETE` | `/api/v1/devices/provision-tokens/{id}` | Protected | Revoke provisioning claim token |
-| `POST` | `/api/v1/devices/claim` | Public (Rate-Limited) | Exchange claim token + MAC for permanent device credentials |
+| `POST` | `/api/v1/devices/claim` | Public (Rate-Limited) | Exchange claim token + MAC (and optional `csr_pem`) for token or X.509 mTLS cert |
+| `POST` | `/api/v1/devices/renew-cert` | Device Token / mTLS | Renew device X.509 client certificate using a fresh CSR |
+| `GET` | `/api/v1/devices/{id}/certificates` | Protected (Scoped) | List issued X.509 certificates for a device |
+| `POST` | `/api/v1/devices/{id}/certificates/{serial}/revoke` | Protected (Scoped) | Revoke a specific device certificate and update CRL |
+| `POST` | `/api/v1/devices/{id}/revoke` | Protected (Scoped) | Quarantine/revoke device access (MQTT + HTTP + OTA) without deleting telemetry |
+| `POST` | `/api/v1/devices/{id}/restore` | Protected (Scoped) | Restore quarantined device access in registry & DynSec |
+| `GET` | `/api/v1/provisioning/config` | Protected | View active `PROVISIONING_SECURITY_MODE`, CA status, and cert TTL |
+| `GET` | `/api/v1/provisioning/ca.crt` | Public | Download internal Device Root CA PEM certificate |
+| `GET` | `/api/v1/provisioning/crl.pem` | Public | Download signed X.509 Certificate Revocation List (CRL) |
+| `GET` | `/api/v1/provisioning/audit` | Protected (Scoped) | Query immutable provisioning and certificate lifecycle audit events |
 | `POST` | `/api/v1/devices/{id}/telemetry` | Device Token (`X-Device-Token`) | Authenticated HTTP telemetry ingestion from edge nodes |
 | `GET` | `/api/v1/devices/{id}/telemetry/latest` | Protected (Scoped) | Fetch latest telemetry record (`O(1)` snapshot) |
 | `GET` | `/api/v1/devices/{id}/telemetry/history` | Protected (Scoped) | Query time-series telemetry (raw or 1m/5m/1h rollups) |
@@ -403,12 +423,12 @@ npm run dev
 
 1. **Shared Persistent Database (`DATABASE_URL`):**
    - Set `DATABASE_URL` (and optionally `POSTGRES_SSLMODE=require`) on the backend service, or supply `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB`.
-   - On startup, `ensureSchemaMigrations()` automatically initializes all core tables (`users`, `tenants`, `channels`, `devices`, `provisioning_tokens`, `telemetry`, `latest_telemetry`, `rules`, `alarms`, `device_commands`, `notification_channels`, `firmware_packages`, `fcm_tokens`) on standard PostgreSQL 16 (no TimescaleDB extension required) so users created on any device appear in **Admin Console** (`admin`) across all systems.
+   - On startup, `ensureSchemaMigrations()` automatically initializes all core tables (`users`, `tenants`, `channels`, `devices`, `provisioning_tokens`, `device_certificates`, `provisioning_audit_logs`, `telemetry`, `latest_telemetry`, `rules`, `alarms`, `device_commands`, `notification_channels`, `firmware_packages`, `fcm_tokens`) on standard PostgreSQL 16 (no TimescaleDB extension required) so users created on any device appear in **Admin Console** (`admin`) across all systems.
    - If no database is connected, **Admin Console** displays a **Temporary In-Memory Mode** banner warning that accounts and devices only live in server RAM.
 2. **Frontend Backend URL (`VITE_API_URL`):**
    - Set `VITE_API_URL` to your deployed backend URL (without a trailing `/`) in your frontend build environment, and redeploy the frontend whenever `VITE_API_URL` changes.
-3. **Keep `JWT_SECRET` Stable:**
-   - Device tokens are encrypted at rest (`auth_token_enc`) using a key derived from `JWT_SECRET`. Keeping `JWT_SECRET` consistent across redeploys ensures saved device tokens remain revealable from **Clients / Devices** and **Live Dashboard**.
+3. **Keep `JWT_SECRET`, `DEVICE_TOKEN_ENC_KEY` & `DEVICE_CA_DIR` Stable:**
+   - Set a dedicated `DEVICE_TOKEN_ENC_KEY` (decoupled from `JWT_SECRET`; legacy `JWT_SECRET`-encrypted tokens remain decryptable via fallback) and persist `DEVICE_CA_DIR` (`ca_data:/app/data/certs` in Docker) so issued device tokens and Device CA certificates survive redeploys.
 
 ---
 
@@ -470,7 +490,9 @@ iot-platform/
 │   │   ├── notifications.go       # Slack, Discord, Webhooks & FCM HTTP v1 push engine
 │   │   ├── sse.go                 # Zero-latency Server-Sent Events broker
 │   │   ├── handlers.go            # Provisioning, device CRUD, rules/alarms, commands
-│   │   └── handlers_test.go       # Comprehensive unit tests (50 tests across packages)
+│   │   ├── provisioning_ca.go     # Internal Device CA, CSR signing, CRL, revocation & audit
+│   │   ├── provisioning_mtls_test.go # mTLS CSR, CRL, quarantine, rollback & proxy tests
+│   │   └── handlers_test.go       # Comprehensive unit tests (58 Go tests across packages)
 │   ├── redis/                     # Redis L1 high-speed caching & rate limiting client
 │   ├── models/                    # Data transfer objects & models
 │   ├── mqtt/                      # Paho MQTT subscriber, publisher & DynSec ACL manager
@@ -483,9 +505,9 @@ iot-platform/
 ├── frontend/                      # React 18 + Vite Management Dashboard
 │   ├── src/
 │   │   ├── components/            # UI components
-│   │   │   ├── AddDeviceModal.jsx     # 3-tab modal: Existing, Register New, Claim Token
+│   │   │   ├── AddDeviceModal.jsx     # 3-tab modal: Existing, Register New, Claim Token (Token + mTLS CSR)
 │   │   │   ├── ChannelsView.jsx       # Groups & channels with linked device badges & unlinking
-│   │   │   ├── DevicesView.jsx        # Device inventory with channel/group tags & auth token reveal/copy/rotate
+│   │   │   ├── DevicesView.jsx        # Device inventory, token reveal/rotate, X.509 certs & quarantine/restore
 │   │   │   ├── DeviceSelector.jsx     # Live dashboard device selector with channel labels
 │   │   │   ├── DeviceControlPanel.jsx # Two-way relay, LED, reboot, OTA & token reveal/rotation
 │   │   │   ├── MetricGauges.jsx       # Auto-scaling radial gauges with dynamic headroom
@@ -498,6 +520,7 @@ iot-platform/
 │   │   ├── api.js                 # Unified API client with device & claim endpoints
 │   │   └── App.jsx                # Core application routing
 │   ├── nginx.conf                 # Production Nginx reverse proxy with SSE buffering off
+│   ├── nginx-mtls.conf.example    # Production HTTPS + optional mTLS client cert forwarding template
 │   └── Dockerfile                 # Multi-stage production Nginx container
 │
 ├── firmware/                      # Edge Microcontroller Firmware
@@ -511,7 +534,8 @@ iot-platform/
 │   ├── init.sql                   # Hypertables, continuous rollups, provisioning_tokens, FKs
 │   ├── mosquitto.conf             # Mosquitto Dynamic Security & listener configuration
 │   ├── mosquitto-entrypoint.sh    # Bootstraps admin & backend DynSec credentials
-│   └── mosquitto-tls.conf.example # Production TLS/MQTTS (8883) Mosquitto template
+│   ├── mosquitto-tls.conf.example # Production TLS/MQTTS (8883) Mosquitto template
+│   └── mosquitto-mtls.conf.example# AWS-style mTLS (use_identity_as_username) + DynSec template
 │
 └── docs/                          # Architecture & Wiring Documentation
     ├── database_schema.md         # TimescaleDB hypertable schema design

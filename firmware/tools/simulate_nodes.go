@@ -2,7 +2,14 @@ package main
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	cryptoRand "crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"log"
@@ -29,31 +36,72 @@ type TelemetryPayload struct {
 }
 
 type simNode struct {
-	DeviceID  string
-	TenantID  string
-	AuthToken string
+	DeviceID   string
+	TenantID   string
+	AuthMode   string
+	AuthToken  string
+	CertPEM    string
+	KeyPEM     string
+	CACertPEM  string
+	CertSerial string
 }
 
-func claimSimNode(backendURL, claimToken, deviceID string) (*simNode, error) {
-	reqBody, _ := json.Marshal(map[string]string{
+func generateECDSACSR(deviceID string) (csrPEM string, keyPEM string, err error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), cryptoRand.Reader)
+	if err != nil {
+		return "", "", err
+	}
+	csrDER, err := x509.CreateCertificateRequest(cryptoRand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: deviceID},
+	}, priv)
+	if err != nil {
+		return "", "", err
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return "", "", err
+	}
+	csrBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+	keyBytes := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return string(csrBytes), string(keyBytes), nil
+}
+
+func claimSimNode(backendURL, claimToken, deviceID string, useMTLS bool, httpClient *http.Client) (*simNode, error) {
+	reqPayload := map[string]string{
 		"claim_token":      claimToken,
 		"device_id":        deviceID,
 		"hardware_id":      "sim-" + deviceID,
 		"device_type":      "ESP32 + DHT22",
 		"firmware_version": "v1.0.0",
-	})
+	}
+
+	var privKeyPEM string
+	if useMTLS {
+		csrPEM, kPEM, err := generateECDSACSR(deviceID)
+		if err != nil {
+			return nil, fmt.Errorf("failed generating ECDSA CSR: %w", err)
+		}
+		privKeyPEM = kPEM
+		reqPayload["csr_pem"] = csrPEM
+	}
+
+	reqBody, _ := json.Marshal(reqPayload)
 	url := strings.TrimRight(backendURL, "/") + "/api/v1/devices/claim"
-	resp, err := http.Post(url, "application/json", bytes.NewBuffer(reqBody))
+	resp, err := httpClient.Post(url, "application/json", bytes.NewBuffer(reqBody))
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
 	var result struct {
-		TenantID  string `json:"tenant_id"`
-		DeviceID  string `json:"device_id"`
-		AuthToken string `json:"auth_token"`
-		Error     string `json:"error"`
+		AuthMode   string `json:"auth_mode"`
+		TenantID   string `json:"tenant_id"`
+		DeviceID   string `json:"device_id"`
+		AuthToken  string `json:"auth_token"`
+		CertPEM    string `json:"certificate_pem"`
+		CACertPEM  string `json:"ca_certificate_pem"`
+		CertSerial string `json:"cert_serial"`
+		Error      string `json:"error"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, err
@@ -62,16 +110,24 @@ func claimSimNode(backendURL, claimToken, deviceID string) (*simNode, error) {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, result.Error)
 	}
 	return &simNode{
-		DeviceID:  result.DeviceID,
-		TenantID:  result.TenantID,
-		AuthToken: result.AuthToken,
+		DeviceID:   result.DeviceID,
+		TenantID:   result.TenantID,
+		AuthMode:   result.AuthMode,
+		AuthToken:  result.AuthToken,
+		CertPEM:    result.CertPEM,
+		KeyPEM:     privKeyPEM,
+		CACertPEM:  result.CACertPEM,
+		CertSerial: result.CertSerial,
 	}, nil
 }
 
 func main() {
-	broker := flag.String("broker", "tcp://localhost:1883", "MQTT Broker URL")
+	broker := flag.String("broker", "tcp://localhost:1883", "MQTT Broker URL (use ssl://host:8883 for mTLS)")
 	backendURL := flag.String("backend", "http://localhost:8080", "Backend API URL for zero-touch claiming")
 	claimToken := flag.String("claim-token", "", "Provisioning claim token (prov_...) for automatic onboarding")
+	useMTLS := flag.Bool("mtls", false, "Use AWS-style ECDSA CSR + X.509 mTLS certificate provisioning")
+	caFile := flag.String("ca-file", "", "Optional CA certificate file for HTTPS/MQTTS TLS verification")
+	tlsInsecure := flag.Bool("insecure", false, "Skip TLS server certificate verification (local dev only)")
 	authToken := flag.String("token", "", "Pre-registered device auth_token (when not using -claim-token)")
 	mqttUser := flag.String("mqtt-user", "", "Optional override MQTT username (defaults to <tenant_id>:<device_id> when token is set)")
 	mqttPass := flag.String("mqtt-pass", "", "Optional override MQTT password (defaults to device auth_token)")
@@ -80,24 +136,43 @@ func main() {
 	tenantID := flag.String("tenant", "a0000000-0000-0000-0000-000000000001", "Tenant UUID")
 	flag.Parse()
 
+	httpTLS := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: *tlsInsecure}
+	if *caFile != "" {
+		if pemBytes, err := os.ReadFile(*caFile); err == nil {
+			pool := x509.NewCertPool()
+			if pool.AppendCertsFromPEM(pemBytes) {
+				httpTLS.RootCAs = pool
+			}
+		}
+	}
+	httpClient := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: httpTLS},
+	}
+
 	nodes := make([]simNode, *numNodes)
 	for i := 0; i < *numNodes; i++ {
 		devID := fmt.Sprintf("esp32-dht22-%02d", i+1)
 		if *claimToken != "" {
-			claimed, err := claimSimNode(*backendURL, *claimToken, devID)
+			claimed, err := claimSimNode(*backendURL, *claimToken, devID, *useMTLS, httpClient)
 			if err != nil {
 				log.Fatalf("Failed claiming node %s via %s: %v", devID, *backendURL, err)
 			}
 			nodes[i] = *claimed
-			tokPreview := claimed.AuthToken
-			if len(tokPreview) > 12 {
-				tokPreview = tokPreview[:12]
+			if claimed.AuthMode == "mtls" {
+				log.Printf("[CLAIM-mTLS] Provisioned %s in tenant %s (cert serial: %s)", claimed.DeviceID, claimed.TenantID, claimed.CertSerial)
+			} else {
+				tokPreview := claimed.AuthToken
+				if len(tokPreview) > 12 {
+					tokPreview = tokPreview[:12]
+				}
+				log.Printf("[CLAIM] Provisioned %s in tenant %s (token: %s...)", claimed.DeviceID, claimed.TenantID, tokPreview)
 			}
-			log.Printf("[CLAIM] Provisioned %s in tenant %s (token: %s...)", claimed.DeviceID, claimed.TenantID, tokPreview)
 		} else {
 			nodes[i] = simNode{
 				DeviceID:  devID,
 				TenantID:  *tenantID,
+				AuthMode:  "token",
 				AuthToken: *authToken,
 			}
 		}
@@ -105,7 +180,7 @@ func main() {
 
 	log.Println("==================================================")
 	log.Printf("Starting Simulated ESP32 + DHT22 Nodes: %d node(s)\n", *numNodes)
-	log.Printf("Broker: %s | Interval: %v\n", *broker, *interval)
+	log.Printf("Broker: %s | Interval: %v | mTLS: %v\n", *broker, *interval, *useMTLS)
 	log.Println("==================================================")
 
 	clients := make([]paho.Client, len(nodes))
@@ -114,7 +189,27 @@ func main() {
 		opts.AddBroker(*broker)
 		opts.SetClientID(fmt.Sprintf("sim-%s-%s-%d", n.TenantID, n.DeviceID, time.Now().UnixNano()%10000))
 		opts.SetAutoReconnect(true)
-		if *mqttUser != "" {
+
+		if n.AuthMode == "mtls" && n.CertPEM != "" && n.KeyPEM != "" {
+			cert, err := tls.X509KeyPair([]byte(n.CertPEM), []byte(n.KeyPEM))
+			if err != nil {
+				log.Fatalf("Failed loading mTLS cert/key for %s: %v", n.DeviceID, err)
+			}
+			pool := x509.NewCertPool()
+			if *caFile != "" {
+				if pemBytes, rErr := os.ReadFile(*caFile); rErr == nil {
+					pool.AppendCertsFromPEM(pemBytes)
+				}
+			} else if n.CACertPEM != "" {
+				pool.AppendCertsFromPEM([]byte(n.CACertPEM))
+			}
+			opts.SetTLSConfig(&tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				Certificates:       []tls.Certificate{cert},
+				RootCAs:            pool,
+				InsecureSkipVerify: *tlsInsecure,
+			})
+		} else if *mqttUser != "" {
 			opts.SetUsername(*mqttUser)
 			opts.SetPassword(*mqttPass)
 		} else if n.AuthToken != "" {
@@ -174,7 +269,6 @@ func main() {
 		log.Printf("[MQTT] Node %s connected & subscribed to %s", n.DeviceID, cmdTopic)
 	}
 
-	// Channel for graceful termination
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
@@ -187,7 +281,6 @@ func main() {
 		startTimes[i] = time.Now()
 	}
 
-	// Base temperatures & humidities for variety
 	baseTemp := []float64{23.5, 26.2}
 	baseHum := []float64{52.0, 58.5}
 
@@ -206,12 +299,14 @@ func main() {
 			payload := TelemetryPayload{
 				DeviceID:     n.DeviceID,
 				TenantID:     n.TenantID,
-				AuthToken:    n.AuthToken,
 				TemperatureC: temp,
 				HumidityPct:  hum,
 				Seq:          seqCounters[i],
 				UptimeS:      int64(time.Since(startTimes[i]).Seconds()),
 				WifiRSSI:     rssi,
+			}
+			if n.AuthMode != "mtls" && n.AuthToken != "" {
+				payload.AuthToken = n.AuthToken
 			}
 
 			data, _ := json.Marshal(payload)
@@ -222,10 +317,8 @@ func main() {
 		}
 	}
 
-	// First immediate publish
 	publishAll()
 
-	// Broadcast initial online status for simulated devices
 	for i, n := range nodes {
 		statusTopic := fmt.Sprintf("tenants/%s/devices/%s/status", n.TenantID, n.DeviceID)
 		clients[i].Publish(statusTopic, 1, true, []byte(`{"status":"online"}`)).Wait()

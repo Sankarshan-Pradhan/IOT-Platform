@@ -40,9 +40,14 @@ type Device struct {
 	Name            string          `json:"name"`
 	DeviceType      string          `json:"device_type"`
 	Status          string          `json:"status"`
+	AuthMode        string          `json:"auth_mode,omitempty"`
 	AuthToken       string          `json:"auth_token,omitempty"`
 	AuthTokenHash   string          `json:"-"`
 	AuthTokenEnc    string          `json:"-"`
+	CertFingerprint string          `json:"cert_fingerprint,omitempty"`
+	CertExpiresAt   *time.Time      `json:"cert_expires_at,omitempty"`
+	RevokedAt       *time.Time      `json:"revoked_at,omitempty"`
+	RevokedReason   string          `json:"revoked_reason,omitempty"`
 	FirmwareVersion string          `json:"firmware_version,omitempty"`
 	Metadata        json.RawMessage `json:"metadata"`
 	CreatedAt       time.Time       `json:"created_at"`
@@ -51,18 +56,20 @@ type Device struct {
 
 // ProvisioningToken represents a single-use or batch bootstrap token used to claim devices into a workspace
 type ProvisioningToken struct {
-	ID          string    `json:"id"`
-	TokenHash   string    `json:"-"`
-	TokenPrefix string    `json:"token_prefix"`
-	TenantID    string    `json:"tenant_id"`
-	ChannelID   string    `json:"channel_id,omitempty"`
-	DeviceType  string    `json:"device_type"`
-	NamePrefix  string    `json:"name_prefix,omitempty"`
-	MaxUses     int       `json:"max_uses"`
-	UsesCount   int       `json:"uses_count"`
-	ExpiresAt   time.Time `json:"expires_at"`
-	CreatedBy   string    `json:"created_by,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID           string    `json:"id"`
+	TokenHash    string    `json:"-"`
+	TokenPrefix  string    `json:"token_prefix"`
+	TenantID     string    `json:"tenant_id"`
+	ChannelID    string    `json:"channel_id,omitempty"`
+	DeviceType   string    `json:"device_type"`
+	NamePrefix   string    `json:"name_prefix,omitempty"`
+	MaxUses      int       `json:"max_uses"`
+	UsesCount    int       `json:"uses_count"`
+	AllowReclaim bool      `json:"allow_reclaim"`
+	RequireMTLS  bool      `json:"require_mtls"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	CreatedBy    string    `json:"created_by,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 // ClaimDeviceRequest represents a device bootstrap/claim request from hardware
@@ -73,6 +80,37 @@ type ClaimDeviceRequest struct {
 	Name            string `json:"name,omitempty"`
 	DeviceType      string `json:"device_type,omitempty"`
 	FirmwareVersion string `json:"firmware_version,omitempty"`
+	CSRPEM          string `json:"csr_pem,omitempty"`
+}
+
+// DeviceCertificate represents an X.509 client certificate issued by the internal Device CA for mTLS auth
+type DeviceCertificate struct {
+	ID                string     `json:"id"`
+	TenantID          string     `json:"tenant_id"`
+	DeviceID          string     `json:"device_id"`
+	SerialNumber      string     `json:"serial_number"`
+	FingerprintSHA256 string     `json:"fingerprint_sha256"`
+	SubjectCN         string     `json:"subject_cn"`
+	CertPEM           string     `json:"cert_pem,omitempty"`
+	Status            string     `json:"status"`
+	RevokedReason     string     `json:"revoked_reason,omitempty"`
+	NotBefore         time.Time  `json:"not_before"`
+	NotAfter          time.Time  `json:"not_after"`
+	RevokedAt         *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+}
+
+// ProvisioningAuditEvent captures immutable security events during device provisioning and cert lifecycle
+type ProvisioningAuditEvent struct {
+	ID         string          `json:"id"`
+	TenantID   string          `json:"tenant_id,omitempty"`
+	DeviceID   string          `json:"device_id,omitempty"`
+	EventType  string          `json:"event_type"`
+	Actor      string          `json:"actor,omitempty"`
+	ClientIP   string          `json:"client_ip,omitempty"`
+	HardwareID string          `json:"hardware_id,omitempty"`
+	Details    json.RawMessage `json:"details"`
+	CreatedAt  time.Time       `json:"created_at"`
 }
 
 // Firmware represents an OTA firmware binary package for remote flashing

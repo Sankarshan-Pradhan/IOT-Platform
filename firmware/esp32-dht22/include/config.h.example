@@ -12,7 +12,7 @@
 #define WIFI_PASSWORD         "YOUR_WIFI_PASSWORD"
 
 // ------------------------------------------------------------------------------
-// 2. MQTT Broker & Backend API Settings
+// 2. MQTT Broker, TLS/mTLS & Backend API Settings
 // ------------------------------------------------------------------------------
 // Host running Mosquitto & Go Backend (use your local LAN IP e.g. 192.168.1.15; do NOT use localhost on ESP32)
 #define MQTT_BROKER           "192.168.1.100"
@@ -20,7 +20,14 @@
 #define BACKEND_HOST          MQTT_BROKER
 #define BACKEND_PORT          8080
 
-// Credentials (leave empty if mosquitto.conf permits anonymous access)
+// Set USE_TLS true + MQTT_PORT 8883 + BACKEND_PORT 443 for encrypted HTTPS/MQTTS
+// Set USE_MTLS_PROVISIONING true to generate an on-chip ECDSA P-256 keypair & CSR
+// during claim onboarding (private key never leaves the ESP32 NVS).
+#define USE_TLS               false
+#define USE_MTLS_PROVISIONING false
+#define TLS_ROOT_CA_PEM       ""
+
+// Credentials (leave empty if mosquitto.conf permits anonymous access or DynSec/mTLS is used)
 #define MQTT_USER             ""
 #define MQTT_PASSWORD         ""
 

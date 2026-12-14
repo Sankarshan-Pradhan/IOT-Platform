@@ -16,7 +16,9 @@ import {
 import {
   createProvisioningToken,
   fetchProvisioningTokens,
-  deleteProvisioningToken
+  deleteProvisioningToken,
+  fetchProvisioningConfig,
+  getDeviceCACertDownloadUrl
 } from '../api';
 
 export default function AddDeviceModal({
@@ -55,14 +57,28 @@ export default function AddDeviceModal({
   const [claimNamePrefix, setClaimNamePrefix] = useState('ESP32 Sensor');
   const [claimMaxUses, setClaimMaxUses] = useState(1);
   const [claimTtlMinutes, setClaimTtlMinutes] = useState(1440);
+  const [claimRequireMtls, setClaimRequireMtls] = useState(false);
+  const [claimAllowReclaim, setClaimAllowReclaim] = useState(false);
+  const [provConfig, setProvConfig] = useState(null);
   const [generatedClaimToken, setGeneratedClaimToken] = useState('');
   const [provTokens, setProvTokens] = useState([]);
   const [isGeneratingClaim, setIsGeneratingClaim] = useState(false);
 
   const loadProvTokens = useCallback(async () => {
     if (!activeTenantId) return;
-    const list = await fetchProvisioningTokens(activeTenantId);
+    const [list, cfg] = await Promise.all([
+      fetchProvisioningTokens(activeTenantId),
+      fetchProvisioningConfig(),
+    ]);
     setProvTokens(list);
+    if (cfg) {
+      setProvConfig(cfg);
+      if (cfg.provisioning_mode === 'mtls_strict') {
+        setClaimRequireMtls(true);
+      } else if (cfg.provisioning_mode === 'token_only') {
+        setClaimRequireMtls(false);
+      }
+    }
   }, [activeTenantId]);
 
   const handleCopyText = (key, text) => {
@@ -190,6 +206,8 @@ export default function AddDeviceModal({
         name_prefix: claimNamePrefix.trim() || 'ESP32 Sensor',
         max_uses: Number(claimMaxUses) || 1,
         ttl_minutes: Number(claimTtlMinutes) || 1440,
+        require_mtls: claimRequireMtls,
+        allow_reclaim: claimAllowReclaim,
       });
       if (res?.provisioning_token) {
         setGeneratedClaimToken(res.provisioning_token);
@@ -618,8 +636,23 @@ export default function AddDeviceModal({
         {mode === 'claim' && (
           <div className="p-6 space-y-4 max-h-[75vh] overflow-y-auto">
             <form onSubmit={handleCreateClaimToken} className="space-y-3">
-              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
-                Generate a short-lived bootstrap token so an ESP32 or node simulator can self-provision via <code className="font-mono font-bold">POST /api/v1/devices/claim</code> and receive its permanent <code className="font-mono font-bold">auth_token</code>.
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold">Zero-Touch Onboarding ({provConfig?.provisioning_mode || 'hybrid'})</span>
+                  {provConfig?.ca_available && (
+                    <a
+                      href={getDeviceCACertDownloadUrl()}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-2 py-0.5 rounded-md bg-white border border-amber-300 text-[10px] font-bold text-amber-900 hover:bg-amber-100"
+                    >
+                      Download Device CA (.crt)
+                    </a>
+                  )}
+                </div>
+                <p>
+                  Generate a short-lived bootstrap token so an ESP32 or simulator can claim either a classic <code className="font-mono font-bold">auth_token</code> or an AWS-style <code className="font-mono font-bold">X.509 mTLS</code> certificate via <code className="font-mono font-bold">POST /api/v1/devices/claim</code>.
+                </p>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -686,6 +719,33 @@ export default function AddDeviceModal({
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                <label className={`flex items-center gap-2 p-2.5 rounded-xl border text-[11px] font-semibold cursor-pointer ${
+                  provConfig?.provisioning_mode === 'token_only'
+                    ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                    : 'bg-emerald-50/60 border-emerald-200 text-emerald-900'
+                }`}>
+                  <input
+                    type="checkbox"
+                    checked={claimRequireMtls}
+                    disabled={provConfig?.provisioning_mode === 'token_only' || provConfig?.provisioning_mode === 'mtls_strict'}
+                    onChange={(e) => setClaimRequireMtls(e.target.checked)}
+                    className="rounded border-slate-300 text-emerald-600"
+                  />
+                  <span>Require X.509 mTLS (CSR)</span>
+                </label>
+
+                <label className="flex items-center gap-2 p-2.5 rounded-xl border bg-slate-50 border-slate-200 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={claimAllowReclaim}
+                    onChange={(e) => setClaimAllowReclaim(e.target.checked)}
+                    className="rounded border-slate-300 text-cyan-600"
+                  />
+                  <span>Allow Re-Claim by Same Hardware</span>
+                </label>
+              </div>
+
               <button
                 type="submit"
                 disabled={isGeneratingClaim}
@@ -717,9 +777,15 @@ export default function AddDeviceModal({
                   <p>1. Connect phone/laptop to Wi-Fi AP <code className="font-mono font-bold">IoT-Setup-XXXX</code> (default WPA2 pass: <code className="font-mono font-bold">iot-setup-2026</code>).</p>
                   <p>2. Open <code className="font-mono font-bold">http://192.168.4.1</code>, enter Wi-Fi, Server IP, and paste this claim token.</p>
                 </div>
-                <p className="text-[10px] font-mono text-emerald-800 break-all">
-                  Simulator: go run firmware/tools/simulate_nodes.go -claim-token {generatedClaimToken}
-                </p>
+                <div className="space-y-1 text-[10px] font-mono text-emerald-900 bg-white/80 p-2 rounded-lg border border-emerald-200">
+                  <p className="font-sans font-bold text-[10px] text-emerald-800 uppercase">Node Simulator Commands:</p>
+                  {!claimRequireMtls && (
+                    <p className="break-all">Token: go run firmware/tools/simulate_nodes.go -claim-token {generatedClaimToken}</p>
+                  )}
+                  {provConfig?.provisioning_mode !== 'token_only' && (
+                    <p className="break-all">mTLS:  go run firmware/tools/simulate_nodes.go -mtls -broker ssl://localhost:8883 -insecure -claim-token {generatedClaimToken}</p>
+                  )}
+                </div>
               </div>
             )}
 
@@ -732,7 +798,19 @@ export default function AddDeviceModal({
                   {provTokens.map((pt) => (
                     <div key={pt.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-[11px]">
                       <div>
-                        <span className="font-mono font-bold text-slate-800">{pt.token_prefix}</span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono font-bold text-slate-800">{pt.token_prefix}</span>
+                          {pt.require_mtls && (
+                            <span className="px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 text-[9px] font-bold">
+                              mTLS Only
+                            </span>
+                          )}
+                          {!pt.allow_reclaim && (
+                            <span className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[9px] font-bold">
+                              Strict One-Claim
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[10px] text-slate-500 flex items-center gap-2 mt-0.5">
                           <span>Uses: {pt.uses_count}/{pt.max_uses}</span>
                           <span>&bull;</span>

@@ -3,9 +3,11 @@ package handlers
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ecdsa"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
@@ -45,6 +47,13 @@ type MQTTProvisioner interface {
 	RevokeDeviceCredentials(tenantID, deviceID string) error
 }
 
+// MTLSProvisioner optionally supports passwordless mTLS client provisioning and disable/enable in DynSec.
+type MTLSProvisioner interface {
+	SyncDeviceMTLSClient(tenantID, deviceID string) error
+	DisableDeviceCredentials(tenantID, deviceID string) error
+	EnableDeviceCredentials(tenantID, deviceID string) error
+}
+
 type cachedRulesEntry struct {
 	rules     []models.Rule
 	fetchedAt time.Time
@@ -61,6 +70,8 @@ type APIHandler struct {
 	memChannels   map[string]models.Channel
 	memDevices    map[string]models.Device
 	memProvTokens map[string]models.ProvisioningToken
+	memDeviceCerts map[string]models.DeviceCertificate
+	memProvAudit  []models.ProvisioningAuditEvent
 	memLatest     map[string]models.LatestTelemetry
 	memHistory    map[string][]models.TelemetryRecord
 	memRules      map[string]models.Rule
@@ -83,6 +94,18 @@ type APIHandler struct {
 	maxTelemetryRecords   int
 	pruneIntervalSec      int
 	allowAutoProvision    bool
+	provisioningMode      string
+	deviceCertTTLDays     int
+	deviceTokenEncKey     string
+	trustedProxyCIDRs     []*net.IPNet
+	deviceCACert          *x509.Certificate
+	deviceCAKey           *ecdsa.PrivateKey
+	deviceCACertPEM       string
+	deviceCAKeyPEM        string
+	deviceCADir           string
+	deviceCACertFile      string
+	deviceCAKeyFile       string
+	deviceCRLFile         string
 	loginLimiter          *ipRateLimiter
 	claimLimiter          *ipRateLimiter
 }
@@ -126,20 +149,26 @@ func (rl *ipRateLimiter) allow(ip string) bool {
 }
 
 func getClientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		if len(parts) > 0 {
-			return strings.TrimSpace(parts[0])
-		}
-	}
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return strings.TrimSpace(xri)
-	}
 	ip := r.RemoteAddr
 	if host, _, err := net.SplitHostPort(ip); err == nil {
 		return host
 	}
 	return ip
+}
+
+func (h *APIHandler) resolveClientIP(r *http.Request) string {
+	if h.isTrustedProxyRequest(r) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
+				return strings.TrimSpace(parts[0])
+			}
+		}
+		if xri := r.Header.Get("X-Real-IP"); xri != "" {
+			return strings.TrimSpace(xri)
+		}
+	}
+	return getClientIP(r)
 }
 
 func NewAPIHandler(db *sql.DB, adminAPIKey string) *APIHandler {
@@ -212,9 +241,11 @@ func NewAPIHandler(db *sql.DB, adminAPIKey string) *APIHandler {
 				UpdatedAt:   now,
 			},
 		},
-		memDevices:    make(map[string]models.Device),
-		memProvTokens: make(map[string]models.ProvisioningToken),
-		memLatest:     make(map[string]models.LatestTelemetry),
+		memDevices:     make(map[string]models.Device),
+		memProvTokens:  make(map[string]models.ProvisioningToken),
+		memDeviceCerts: make(map[string]models.DeviceCertificate),
+		memProvAudit:   make([]models.ProvisioningAuditEvent, 0),
+		memLatest:      make(map[string]models.LatestTelemetry),
 		memHistory:    make(map[string][]models.TelemetryRecord),
 		memRules: map[string]models.Rule{
 			"rule-temp-overheat": {
@@ -245,8 +276,24 @@ func NewAPIHandler(db *sql.DB, adminAPIKey string) *APIHandler {
 		maxTelemetryRecords:     10000,
 		pruneIntervalSec:        30,
 		allowAutoProvision:      strings.EqualFold(os.Getenv("ALLOW_AUTO_PROVISION"), "true"),
+		provisioningMode:        normalizeProvisioningMode(os.Getenv("PROVISIONING_SECURITY_MODE")),
+		deviceCertTTLDays:       90,
+		deviceTokenEncKey:       strings.TrimSpace(os.Getenv("DEVICE_TOKEN_ENC_KEY")),
+		trustedProxyCIDRs:       parseTrustedProxies(os.Getenv("TRUSTED_PROXIES")),
+		deviceCACertPEM:         os.Getenv("DEVICE_CA_CERT_PEM"),
+		deviceCAKeyPEM:          os.Getenv("DEVICE_CA_KEY_PEM"),
+		deviceCADir:             strings.TrimSpace(os.Getenv("DEVICE_CA_DIR")),
+		deviceCACertFile:        strings.TrimSpace(os.Getenv("DEVICE_CA_CERT_FILE")),
+		deviceCAKeyFile:         strings.TrimSpace(os.Getenv("DEVICE_CA_KEY_FILE")),
+		deviceCRLFile:           strings.TrimSpace(os.Getenv("DEVICE_CRL_FILE")),
 		loginLimiter:            newIPRateLimiter(20, 1*time.Minute),
 		claimLimiter:            newIPRateLimiter(30, 1*time.Minute),
+	}
+
+	if envTTL := os.Getenv("DEVICE_CERT_TTL_DAYS"); envTTL != "" {
+		if parsed, err := strconv.Atoi(envTTL); err == nil && parsed >= 1 && parsed <= 3650 {
+			h.deviceCertTTLDays = parsed
+		}
 	}
 
 	if envMax := os.Getenv("MAX_TELEMETRY_RECORDS"); envMax != "" {
@@ -437,6 +484,9 @@ func (h *APIHandler) ensureSchemaMigrations() {
 		ALTER TABLE devices ADD COLUMN IF NOT EXISTS auth_token VARCHAR(128);
 		ALTER TABLE devices ADD COLUMN IF NOT EXISTS auth_token_hash VARCHAR(128);
 		ALTER TABLE devices ADD COLUMN IF NOT EXISTS auth_token_enc TEXT;
+		ALTER TABLE devices ADD COLUMN IF NOT EXISTS auth_mode VARCHAR(32) NOT NULL DEFAULT 'token';
+		ALTER TABLE devices ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+		ALTER TABLE devices ADD COLUMN IF NOT EXISTS revoked_reason TEXT;
 		ALTER TABLE devices ADD COLUMN IF NOT EXISTS firmware_version VARCHAR(64) DEFAULT 'v1.0.0';
 		CREATE INDEX IF NOT EXISTS idx_devices_tenant_id ON devices(tenant_id);
 		CREATE INDEX IF NOT EXISTS idx_devices_channel_id ON devices(channel_id);
@@ -453,12 +503,47 @@ func (h *APIHandler) ensureSchemaMigrations() {
 			name_prefix VARCHAR(128) DEFAULT 'ESP32 Sensor',
 			max_uses INTEGER NOT NULL DEFAULT 1,
 			uses_count INTEGER NOT NULL DEFAULT 0,
+			allow_reclaim BOOLEAN NOT NULL DEFAULT TRUE,
+			require_mtls BOOLEAN NOT NULL DEFAULT FALSE,
 			expires_at TIMESTAMPTZ NOT NULL,
 			created_by VARCHAR(64),
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
+		ALTER TABLE provisioning_tokens ADD COLUMN IF NOT EXISTS allow_reclaim BOOLEAN NOT NULL DEFAULT TRUE;
+		ALTER TABLE provisioning_tokens ADD COLUMN IF NOT EXISTS require_mtls BOOLEAN NOT NULL DEFAULT FALSE;
 		CREATE INDEX IF NOT EXISTS idx_provisioning_tokens_tenant ON provisioning_tokens(tenant_id);
 		CREATE INDEX IF NOT EXISTS idx_provisioning_tokens_hash ON provisioning_tokens(token_hash);`,
+
+		`CREATE TABLE IF NOT EXISTS device_certificates (
+			id VARCHAR(64) PRIMARY KEY,
+			tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+			device_id VARCHAR(100) NOT NULL,
+			serial_number VARCHAR(128) NOT NULL UNIQUE,
+			fingerprint_sha256 VARCHAR(128) NOT NULL,
+			subject_cn VARCHAR(255) NOT NULL,
+			cert_pem TEXT NOT NULL,
+			status VARCHAR(32) NOT NULL DEFAULT 'ACTIVE',
+			revoked_reason TEXT,
+			not_before TIMESTAMPTZ NOT NULL,
+			not_after TIMESTAMPTZ NOT NULL,
+			revoked_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_device_certs_tenant_device ON device_certificates(tenant_id, device_id);
+		CREATE INDEX IF NOT EXISTS idx_device_certs_status ON device_certificates(status);`,
+
+		`CREATE TABLE IF NOT EXISTS provisioning_audit_logs (
+			id VARCHAR(64) PRIMARY KEY,
+			tenant_id VARCHAR(64),
+			device_id VARCHAR(100),
+			event_type VARCHAR(64) NOT NULL,
+			actor VARCHAR(128),
+			client_ip VARCHAR(64),
+			hardware_id VARCHAR(128),
+			details JSONB NOT NULL DEFAULT '{}'::jsonb,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_prov_audit_tenant_time ON provisioning_audit_logs(tenant_id, created_at DESC);`,
 
 		`CREATE TABLE IF NOT EXISTS telemetry (
 			time TIMESTAMPTZ NOT NULL,
@@ -649,6 +734,7 @@ func (h *APIHandler) SetDB(db *sql.DB) {
 	h.DB = db
 	h.mu.Unlock()
 	h.ensureSchemaMigrations()
+	go h.ReconcileMQTTDynamicSecurity()
 }
 
 func (h *APIHandler) isDBReady() bool {
@@ -911,6 +997,18 @@ func maskDeviceToken(token string) string {
 }
 
 func (h *APIHandler) tokenCipherKey() []byte {
+	secret := strings.TrimSpace(h.deviceTokenEncKey)
+	if secret == "" {
+		secret = strings.TrimSpace(h.JWTSecret)
+	}
+	if secret == "" {
+		secret = "iot_jwt_super_secret_key_2026"
+	}
+	sum := sha256.Sum256([]byte("device-token-enc:" + secret))
+	return sum[:]
+}
+
+func (h *APIHandler) legacyJWTCipherKey() []byte {
 	secret := strings.TrimSpace(h.JWTSecret)
 	if secret == "" {
 		secret = "iot_jwt_super_secret_key_2026"
@@ -940,16 +1038,8 @@ func (h *APIHandler) encryptDeviceToken(rawToken string) string {
 	return base64.StdEncoding.EncodeToString(sealed)
 }
 
-func (h *APIHandler) decryptDeviceToken(enc string) (string, error) {
-	enc = strings.TrimSpace(enc)
-	if enc == "" {
-		return "", fmt.Errorf("empty encrypted token")
-	}
-	data, err := base64.StdEncoding.DecodeString(enc)
-	if err != nil {
-		return "", err
-	}
-	block, err := aes.NewCipher(h.tokenCipherKey())
+func decryptWithKey(key []byte, data []byte) (string, error) {
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", err
 	}
@@ -966,6 +1056,27 @@ func (h *APIHandler) decryptDeviceToken(enc string) (string, error) {
 		return "", err
 	}
 	return string(plain), nil
+}
+
+func (h *APIHandler) decryptDeviceToken(enc string) (string, error) {
+	enc = strings.TrimSpace(enc)
+	if enc == "" {
+		return "", fmt.Errorf("empty encrypted token")
+	}
+	data, err := base64.StdEncoding.DecodeString(enc)
+	if err != nil {
+		return "", err
+	}
+	plain, err := decryptWithKey(h.tokenCipherKey(), data)
+	if err == nil {
+		return plain, nil
+	}
+	if strings.TrimSpace(h.deviceTokenEncKey) != "" {
+		if fallbackPlain, fbErr := decryptWithKey(h.legacyJWTCipherKey(), data); fbErr == nil {
+			return fallbackPlain, nil
+		}
+	}
+	return "", err
 }
 
 func sanitizeDeviceID(raw string) string {
@@ -1022,7 +1133,8 @@ func (h *APIHandler) resolveDeviceForTenant(tenantID, identifier string) (*model
 		if tenantID != "" {
 			query := `
 				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
-				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       COALESCE(auth_mode, 'token'), COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''),
+				       revoked_at, COALESCE(revoked_reason, ''), COALESCE(firmware_version, 'v1.0.0'),
 				       metadata, created_at, updated_at
 				FROM devices
 				WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2)
@@ -1032,7 +1144,8 @@ func (h *APIHandler) resolveDeviceForTenant(tenantID, identifier string) (*model
 		} else {
 			query := `
 				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
-				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       COALESCE(auth_mode, 'token'), COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''),
+				       revoked_at, COALESCE(revoked_reason, ''), COALESCE(firmware_version, 'v1.0.0'),
 				       metadata, created_at, updated_at
 				FROM devices
 				WHERE id::text = $1 OR device_id = $1
@@ -1043,12 +1156,18 @@ func (h *APIHandler) resolveDeviceForTenant(tenantID, identifier string) (*model
 
 		var d models.Device
 		var metadataBytes []byte
+		var revAt sql.NullTime
 		err := row.Scan(
 			&d.ID, &d.TenantID, &d.ChannelID, &d.DeviceID, &d.Name, &d.DeviceType, &d.Status,
-			&d.AuthToken, &d.AuthTokenHash, &d.AuthTokenEnc, &d.FirmwareVersion,
+			&d.AuthMode, &d.AuthToken, &d.AuthTokenHash, &d.AuthTokenEnc,
+			&revAt, &d.RevokedReason, &d.FirmwareVersion,
 			&metadataBytes, &d.CreatedAt, &d.UpdatedAt,
 		)
 		if err == nil {
+			if revAt.Valid {
+				t := revAt.Time
+				d.RevokedAt = &t
+			}
 			d.Metadata = json.RawMessage(metadataBytes)
 			return &d, nil
 		}
@@ -1739,6 +1858,11 @@ func (h *APIHandler) CreateDevice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "Forbidden: you do not have permission to register devices in this workspace")
 		return
 	}
+	if existing, err := h.resolveDeviceForTenant(d.TenantID, d.DeviceID); err == nil && existing != nil {
+		writeError(w, http.StatusConflict, fmt.Sprintf("Conflict: device_id '%s' already exists in this workspace", d.DeviceID))
+		return
+	}
+
 	if d.DeviceType == "" {
 		d.DeviceType = "ESP32 + DHT22"
 	}
@@ -1748,10 +1872,14 @@ func (h *APIHandler) CreateDevice(w http.ResponseWriter, r *http.Request) {
 	if d.FirmwareVersion == "" {
 		d.FirmwareVersion = "v1.0.0"
 	}
+	d.AuthMode = "token"
 	rawAuthToken := strings.TrimSpace(d.AuthToken)
 	if rawAuthToken == "" {
-		tokenBytes := make([]byte, 16)
-		_, _ = rand.Read(tokenBytes)
+		tokenBytes := make([]byte, 24)
+		if _, err := rand.Read(tokenBytes); err != nil {
+			writeError(w, http.StatusInternalServerError, "Failed generating secure device token")
+			return
+		}
 		rawAuthToken = fmt.Sprintf("dev_tok_%x", tokenBytes)
 	}
 	d.AuthTokenHash = hashDeviceToken(rawAuthToken)
@@ -1768,51 +1896,21 @@ func (h *APIHandler) CreateDevice(w http.ResponseWriter, r *http.Request) {
 
 	// Save to DB (store masked hint, SHA-256 hash, and encrypted token; raw token returned once below and via owner-only reveal)
 	if h.isDBReady() {
+		var chArg interface{}
 		if d.ChannelID != "" {
-			query := `
-				INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, auth_token_hash, auth_token_enc, firmware_version, metadata, created_at, updated_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-				ON CONFLICT (tenant_id, device_id) DO UPDATE SET
-					name = EXCLUDED.name,
-					device_type = EXCLUDED.device_type,
-					channel_id = EXCLUDED.channel_id,
-					status = EXCLUDED.status,
-					auth_token = EXCLUDED.auth_token,
-					auth_token_hash = EXCLUDED.auth_token_hash,
-					auth_token_enc = EXCLUDED.auth_token_enc,
-					updated_at = NOW();
-			`
-			_, err := h.DB.Exec(query, d.TenantID, d.ChannelID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.AuthTokenEnc, d.FirmwareVersion, string(d.Metadata), now, now)
-			if err != nil {
-				log.Printf("[DB] Error inserting device with channel: %v, attempting fallback without channel", err)
-				fallbackQuery := `
-					INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash, auth_token_enc, firmware_version, metadata, created_at, updated_at)
-					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-					ON CONFLICT (tenant_id, device_id) DO UPDATE SET
-						name = EXCLUDED.name,
-						device_type = EXCLUDED.device_type,
-						status = EXCLUDED.status,
-						auth_token = EXCLUDED.auth_token,
-						auth_token_hash = EXCLUDED.auth_token_hash,
-						auth_token_enc = EXCLUDED.auth_token_enc,
-						updated_at = NOW();
-				`
-				_, _ = h.DB.Exec(fallbackQuery, d.TenantID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.AuthTokenEnc, d.FirmwareVersion, string(d.Metadata), now, now)
+			chArg = d.ChannelID
+		}
+		query := `
+			INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_mode, auth_token, auth_token_hash, auth_token_enc, firmware_version, metadata, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, 'token', $7, $8, $9, $10, $11, $12, $13);
+		`
+		if _, err := h.DB.Exec(query, d.TenantID, chArg, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.AuthTokenEnc, d.FirmwareVersion, string(d.Metadata), now, now); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "duplicate") || strings.Contains(strings.ToLower(err.Error()), "unique") {
+				writeError(w, http.StatusConflict, fmt.Sprintf("Conflict: device_id '%s' already exists in this workspace", d.DeviceID))
+				return
 			}
-		} else {
-			query := `
-				INSERT INTO devices (tenant_id, device_id, name, device_type, status, auth_token, auth_token_hash, auth_token_enc, firmware_version, metadata, created_at, updated_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-				ON CONFLICT (tenant_id, device_id) DO UPDATE SET
-					name = EXCLUDED.name,
-					device_type = EXCLUDED.device_type,
-					status = EXCLUDED.status,
-					auth_token = EXCLUDED.auth_token,
-					auth_token_hash = EXCLUDED.auth_token_hash,
-					auth_token_enc = EXCLUDED.auth_token_enc,
-					updated_at = NOW();
-			`
-			_, _ = h.DB.Exec(query, d.TenantID, d.DeviceID, d.Name, d.DeviceType, d.Status, maskedToken, d.AuthTokenHash, d.AuthTokenEnc, d.FirmwareVersion, string(d.Metadata), now, now)
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed registering device: %v", err))
+			return
 		}
 	}
 
@@ -1822,6 +1920,10 @@ func (h *APIHandler) CreateDevice(w http.ResponseWriter, r *http.Request) {
 	h.mu.Unlock()
 
 	h.syncDeviceMQTTCredentials(d.TenantID, d.DeviceID, rawAuthToken)
+	h.recordProvisioningAudit(d.TenantID, d.DeviceID, "device.created_manual", caller.Username, h.resolveClientIP(r), "", map[string]interface{}{
+		"auth_mode":   "token",
+		"device_type": d.DeviceType,
+	})
 
 	respDevice := d
 	respDevice.AuthToken = rawAuthToken
@@ -2017,7 +2119,7 @@ func (h *APIHandler) GetDevices(w http.ResponseWriter, r *http.Request) {
 		if caller.Role == "admin" {
 			query := `
 				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status, 
-				       COALESCE(auth_token, ''), COALESCE(firmware_version, 'v1.0.0'), metadata, created_at, updated_at
+				       COALESCE(auth_mode, 'token'), COALESCE(auth_token, ''), revoked_at, COALESCE(revoked_reason, ''), COALESCE(firmware_version, 'v1.0.0'), metadata, created_at, updated_at
 				FROM devices
 				WHERE ($1 = '' OR tenant_id::text = $1)
 				  AND ($2 = '' OR channel_id = $2)
@@ -2028,7 +2130,7 @@ func (h *APIHandler) GetDevices(w http.ResponseWriter, r *http.Request) {
 		} else if tenantID != "" {
 			query := `
 				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status, 
-				       COALESCE(auth_token, ''), COALESCE(firmware_version, 'v1.0.0'), metadata, created_at, updated_at
+				       COALESCE(auth_mode, 'token'), COALESCE(auth_token, ''), revoked_at, COALESCE(revoked_reason, ''), COALESCE(firmware_version, 'v1.0.0'), metadata, created_at, updated_at
 				FROM devices
 				WHERE tenant_id::text = $1
 				  AND ($2 = '' OR channel_id = $2)
@@ -2040,7 +2142,7 @@ func (h *APIHandler) GetDevices(w http.ResponseWriter, r *http.Request) {
 			// Regular user without tenant filter: scope to all caller-owned tenants
 			query := `
 				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status, 
-				       COALESCE(auth_token, ''), COALESCE(firmware_version, 'v1.0.0'), metadata, created_at, updated_at
+				       COALESCE(auth_mode, 'token'), COALESCE(auth_token, ''), revoked_at, COALESCE(revoked_reason, ''), COALESCE(firmware_version, 'v1.0.0'), metadata, created_at, updated_at
 				FROM devices
 				WHERE tenant_id IN (
 					SELECT id FROM tenants WHERE owner_id = $1 OR owner_id = $2 OR (owner_email != '' AND owner_email = $3)
@@ -2058,13 +2160,29 @@ func (h *APIHandler) GetDevices(w http.ResponseWriter, r *http.Request) {
 			for rows.Next() {
 				var d models.Device
 				var metadataBytes []byte
+				var revAt sql.NullTime
 				if err := rows.Scan(
 					&d.ID, &d.TenantID, &d.ChannelID, &d.DeviceID, &d.Name, &d.DeviceType, &d.Status,
-					&d.AuthToken, &d.FirmwareVersion,
+					&d.AuthMode, &d.AuthToken, &revAt, &d.RevokedReason, &d.FirmwareVersion,
 					&metadataBytes, &d.CreatedAt, &d.UpdatedAt,
 				); err == nil {
+					if revAt.Valid {
+						t := revAt.Time
+						d.RevokedAt = &t
+					}
 					d.Metadata = json.RawMessage(metadataBytes)
 					d.AuthToken = maskDeviceToken(d.AuthToken)
+					var fp string
+					var exp time.Time
+					if cErr := h.DB.QueryRow(`
+						SELECT fingerprint_sha256, not_after
+						FROM device_certificates
+						WHERE tenant_id::text = $1 AND device_id = $2 AND status = 'ACTIVE'
+						ORDER BY created_at DESC LIMIT 1;
+					`, d.TenantID, d.DeviceID).Scan(&fp, &exp); cErr == nil {
+						d.CertFingerprint = fp
+						d.CertExpiresAt = &exp
+					}
 					devices = append(devices, d)
 				}
 			}
@@ -2098,6 +2216,18 @@ func (h *APIHandler) GetDevices(w http.ResponseWriter, r *http.Request) {
 		}
 		dc := d
 		dc.AuthToken = maskDeviceToken(dc.AuthToken)
+		if dc.AuthMode == "" {
+			dc.AuthMode = "token"
+		}
+		for _, c := range h.memDeviceCerts {
+			if c.TenantID == dc.TenantID && c.DeviceID == dc.DeviceID && c.Status == "ACTIVE" {
+				if dc.CertExpiresAt == nil || c.NotAfter.After(*dc.CertExpiresAt) {
+					dc.CertFingerprint = c.FingerprintSHA256
+					exp := c.NotAfter
+					dc.CertExpiresAt = &exp
+				}
+			}
+		}
 		devices = append(devices, dc)
 	}
 
@@ -2598,6 +2728,7 @@ func (h *APIHandler) RegenerateDeviceToken(w http.ResponseWriter, r *http.Reques
 	}
 
 	h.syncDeviceMQTTCredentials(dev.TenantID, dev.DeviceID, newToken)
+	h.recordProvisioningAudit(dev.TenantID, dev.DeviceID, "device.token_rotated", caller.Username, h.resolveClientIP(r), "", nil)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":        "success",
@@ -2642,6 +2773,8 @@ func (h *APIHandler) RevealDeviceToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	h.recordProvisioningAudit(dev.TenantID, dev.DeviceID, "device.token_revealed", caller.Username, h.resolveClientIP(r), "", nil)
+
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":        "success",
 		"tenant_id":     dev.TenantID,
@@ -2670,13 +2803,19 @@ func (h *APIHandler) extractDeviceToken(r *http.Request) string {
 }
 
 func (h *APIHandler) authenticateDeviceRequest(r *http.Request, tenantHint, deviceID string) (*models.Device, int, string) {
+	tenantHint = strings.TrimSpace(tenantHint)
+
+	// 0. Check mTLS client certificate authentication first (direct TLS or trusted reverse proxy)
+	if certDev, certCode, certMsg, usedCert := h.authenticateDeviceCertRequest(r, tenantHint, deviceID); usedCert {
+		return certDev, certCode, certMsg
+	}
+
 	token := h.extractDeviceToken(r)
 	if token == "" {
-		return nil, http.StatusUnauthorized, "Unauthorized: device auth token required (X-Device-Token or Authorization: Bearer)"
+		return nil, http.StatusUnauthorized, "Unauthorized: device auth token or mTLS client certificate required"
 	}
 
 	tokenHash := hashDeviceToken(token)
-	tenantHint = strings.TrimSpace(tenantHint)
 
 	// 1. Fast-path lookup in warm in-memory device registry
 	var dev *models.Device
@@ -2706,7 +2845,8 @@ func (h *APIHandler) authenticateDeviceRequest(r *http.Request, tenantHint, devi
 		if tenantHint != "" {
 			row = h.DB.QueryRow(`
 				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
-				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       COALESCE(auth_mode, 'token'), COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''),
+				       revoked_at, COALESCE(revoked_reason, ''), COALESCE(firmware_version, 'v1.0.0'),
 				       metadata, created_at, updated_at
 				FROM devices
 				WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $2)
@@ -2715,7 +2855,8 @@ func (h *APIHandler) authenticateDeviceRequest(r *http.Request, tenantHint, devi
 		} else {
 			row = h.DB.QueryRow(`
 				SELECT id, tenant_id, COALESCE(channel_id::text, ''), device_id, name, device_type, status,
-				       COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''), COALESCE(firmware_version, 'v1.0.0'),
+				       COALESCE(auth_mode, 'token'), COALESCE(auth_token, ''), COALESCE(auth_token_hash, ''), COALESCE(auth_token_enc, ''),
+				       revoked_at, COALESCE(revoked_reason, ''), COALESCE(firmware_version, 'v1.0.0'),
 				       metadata, created_at, updated_at
 				FROM devices
 				WHERE auth_token_hash = $1 AND (id::text = $2 OR device_id = $2)
@@ -2725,11 +2866,17 @@ func (h *APIHandler) authenticateDeviceRequest(r *http.Request, tenantHint, devi
 
 		var d models.Device
 		var metadataBytes []byte
+		var revAt sql.NullTime
 		if err := row.Scan(
 			&d.ID, &d.TenantID, &d.ChannelID, &d.DeviceID, &d.Name, &d.DeviceType, &d.Status,
-			&d.AuthToken, &d.AuthTokenHash, &d.AuthTokenEnc, &d.FirmwareVersion,
+			&d.AuthMode, &d.AuthToken, &d.AuthTokenHash, &d.AuthTokenEnc,
+			&revAt, &d.RevokedReason, &d.FirmwareVersion,
 			&metadataBytes, &d.CreatedAt, &d.UpdatedAt,
 		); err == nil {
+			if revAt.Valid {
+				t := revAt.Time
+				d.RevokedAt = &t
+			}
 			d.Metadata = json.RawMessage(metadataBytes)
 			dev = &d
 			h.mu.Lock()
@@ -2740,6 +2887,10 @@ func (h *APIHandler) authenticateDeviceRequest(r *http.Request, tenantHint, devi
 
 	if dev == nil {
 		return nil, http.StatusUnauthorized, "Unauthorized: device is not provisioned or auth token is invalid"
+	}
+
+	if dev.RevokedAt != nil || strings.EqualFold(dev.Status, "revoked") {
+		return nil, http.StatusForbidden, "Forbidden: device provisioning has been revoked"
 	}
 
 	if tenantHint != "" && dev.TenantID != tenantHint {
@@ -2754,12 +2905,8 @@ func (h *APIHandler) authenticateDeviceRequest(r *http.Request, tenantHint, devi
 }
 
 // ProcessTelemetryWithToken validates an optional (or required via REQUIRE_MQTT_DEVICE_TOKEN) device auth_token
-// before delegating to ProcessTelemetry.
+// before delegating to ProcessTelemetry. Devices authenticated via mTLS X.509 certificates do not carry static passwords.
 func (h *APIHandler) ProcessTelemetryWithToken(tenantID, channelID, deviceID, authToken string, telemetryTime time.Time, payloadData []byte) error {
-	if strings.EqualFold(os.Getenv("REQUIRE_MQTT_DEVICE_TOKEN"), "true") && strings.TrimSpace(authToken) == "" {
-		return fmt.Errorf("device auth_token is required for MQTT ingestion")
-	}
-
 	effectiveTenant := strings.TrimSpace(tenantID)
 	if effectiveTenant == "" {
 		effectiveTenant = "a0000000-0000-0000-0000-000000000001"
@@ -2771,8 +2918,20 @@ func (h *APIHandler) ProcessTelemetryWithToken(tenantID, channelID, deviceID, au
 		if err != nil {
 			return fmt.Errorf("device '%s' is not provisioned in tenant '%s'", deviceID, effectiveTenant)
 		}
+		if dev.RevokedAt != nil || strings.EqualFold(dev.Status, "revoked") {
+			return fmt.Errorf("device '%s' provisioning has been revoked", deviceID)
+		}
 		if dev.AuthTokenHash == "" || !hmac.Equal([]byte(dev.AuthTokenHash), []byte(hashDeviceToken(authToken))) {
 			return fmt.Errorf("invalid device auth_token for device '%s'", deviceID)
+		}
+		preResolved = dev
+	} else if strings.EqualFold(os.Getenv("REQUIRE_MQTT_DEVICE_TOKEN"), "true") {
+		dev, err := h.resolveDeviceForTenant(effectiveTenant, deviceID)
+		if err != nil || !strings.EqualFold(dev.AuthMode, "mtls") {
+			return fmt.Errorf("device auth_token is required for MQTT ingestion")
+		}
+		if dev.RevokedAt != nil || strings.EqualFold(dev.Status, "revoked") {
+			return fmt.Errorf("device '%s' provisioning has been revoked", deviceID)
 		}
 		preResolved = dev
 	}
@@ -2838,6 +2997,9 @@ func (h *APIHandler) processTelemetryWithDevice(tenantID, channelID, deviceID st
 		if resolveErr != nil && !h.isAutoProvisionEnabled() {
 			return fmt.Errorf("device '%s' is not provisioned in tenant '%s'", deviceID, tenantID)
 		}
+	}
+	if existingDevPtr != nil && (existingDevPtr.RevokedAt != nil || strings.EqualFold(existingDevPtr.Status, "revoked")) {
+		return fmt.Errorf("device '%s' provisioning has been revoked", deviceID)
 	}
 
 	// Extract optional reported firmware_version from telemetry payload
@@ -3127,6 +3289,11 @@ func (h *APIHandler) DeleteDevice(w http.ResponseWriter, r *http.Request) {
 	delete(h.memDevices, k)
 	delete(h.memLatest, k)
 	delete(h.memHistory, k)
+	for ser, c := range h.memDeviceCerts {
+		if c.TenantID == dev.TenantID && c.DeviceID == businessDevID {
+			delete(h.memDeviceCerts, ser)
+		}
+	}
 	h.mu.Unlock()
 
 	if h.redisCache != nil {
@@ -3137,6 +3304,7 @@ func (h *APIHandler) DeleteDevice(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.isDBReady() {
+		_, _ = h.DB.Exec("DELETE FROM device_certificates WHERE tenant_id::text = $1 AND device_id = $2", dev.TenantID, businessDevID)
 		_, _ = h.DB.Exec("DELETE FROM devices WHERE tenant_id::text = $1 AND (id::text = $2 OR device_id = $3)", dev.TenantID, id, businessDevID)
 		_, _ = h.DB.Exec("DELETE FROM latest_telemetry WHERE tenant_id::text = $1 AND (device_id = $2 OR device_id = $3)", dev.TenantID, id, businessDevID)
 		_, _ = h.DB.Exec("DELETE FROM telemetry WHERE tenant_id::text = $1 AND (device_id = $2 OR device_id = $3)", dev.TenantID, id, businessDevID)
@@ -3144,6 +3312,7 @@ func (h *APIHandler) DeleteDevice(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.revokeDeviceMQTTCredentials(dev.TenantID, businessDevID)
+	h.recordProvisioningAudit(dev.TenantID, businessDevID, "device.deleted", caller.Username, h.resolveClientIP(r), "", nil)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":  "success",
@@ -3159,8 +3328,31 @@ func (h *APIHandler) ResetDevices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	type revokeTarget struct {
+		tenantID string
+		deviceID string
+	}
+	toRevoke := make([]revokeTarget, 0)
+
+	if h.isDBReady() {
+		rows, err := h.DB.Query("SELECT tenant_id::text, device_id FROM devices")
+		if err == nil {
+			for rows.Next() {
+				var tID, dID string
+				if scanErr := rows.Scan(&tID, &dID); scanErr == nil {
+					toRevoke = append(toRevoke, revokeTarget{tenantID: tID, deviceID: dID})
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
 	h.mu.Lock()
+	for _, d := range h.memDevices {
+		toRevoke = append(toRevoke, revokeTarget{tenantID: d.TenantID, deviceID: d.DeviceID})
+	}
 	h.memDevices = make(map[string]models.Device)
+	h.memDeviceCerts = make(map[string]models.DeviceCertificate)
 	h.memLatest = make(map[string]models.LatestTelemetry)
 	h.memHistory = make(map[string][]models.TelemetryRecord)
 	h.mu.Unlock()
@@ -3170,10 +3362,24 @@ func (h *APIHandler) ResetDevices(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.isDBReady() {
+		_, _ = h.DB.Exec("DELETE FROM device_certificates")
 		_, _ = h.DB.Exec("DELETE FROM latest_telemetry")
 		_, _ = h.DB.Exec("DELETE FROM telemetry")
 		_, _ = h.DB.Exec("DELETE FROM devices")
 	}
+
+	seen := make(map[string]bool)
+	for _, target := range toRevoke {
+		k := deviceKey(target.tenantID, target.deviceID)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		h.revokeDeviceMQTTCredentials(target.tenantID, target.deviceID)
+	}
+	h.recordProvisioningAudit("", "", "platform.devices_reset", caller.Username, h.resolveClientIP(r), "", map[string]interface{}{
+		"revoked_count": len(seen),
+	})
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":  "success",
@@ -3520,6 +3726,10 @@ func (h *APIHandler) ProcessDeviceStatus(tenantID, deviceID, status string) erro
 	if tenantID != "" {
 		k := deviceKey(tenantID, deviceID)
 		if dev, exists := h.memDevices[k]; exists {
+			if dev.RevokedAt != nil || strings.EqualFold(dev.Status, "revoked") {
+				h.mu.Unlock()
+				return fmt.Errorf("device '%s' provisioning has been revoked", deviceID)
+			}
 			dev.Status = status
 			dev.UpdatedAt = now
 			h.memDevices[k] = dev
@@ -3527,6 +3737,10 @@ func (h *APIHandler) ProcessDeviceStatus(tenantID, deviceID, status string) erro
 	} else {
 		for k, dev := range h.memDevices {
 			if dev.DeviceID == deviceID || dev.ID == deviceID {
+				if dev.RevokedAt != nil || strings.EqualFold(dev.Status, "revoked") {
+					h.mu.Unlock()
+					return fmt.Errorf("device '%s' provisioning has been revoked", deviceID)
+				}
 				dev.Status = status
 				dev.UpdatedAt = now
 				h.memDevices[k] = dev
@@ -3543,14 +3757,14 @@ func (h *APIHandler) ProcessDeviceStatus(tenantID, deviceID, status string) erro
 			_, _ = h.DB.Exec(`
 				UPDATE devices
 				SET status = $1, updated_at = $2
-				WHERE tenant_id::text = $3 AND (device_id = $4 OR id::text = $4);
+				WHERE tenant_id::text = $3 AND (device_id = $4 OR id::text = $4) AND revoked_at IS NULL AND status != 'revoked';
 			`, status, now, tenantID, deviceID)
 		} else {
 			_ = h.DB.QueryRow("SELECT COALESCE(tenant_id::text, '') FROM devices WHERE device_id = $1 OR id::text = $1", deviceID).Scan(&tenantID)
 			_, _ = h.DB.Exec(`
 				UPDATE devices
 				SET status = $1, updated_at = $2
-				WHERE device_id = $3 OR id::text = $3;
+				WHERE (device_id = $3 OR id::text = $3) AND revoked_at IS NULL AND status != 'revoked';
 			`, status, now, deviceID)
 		}
 	}
@@ -3780,12 +3994,14 @@ func (h *APIHandler) CreateProvisioningToken(w http.ResponseWriter, r *http.Requ
 	}
 
 	var req struct {
-		TenantID   string `json:"tenant_id"`
-		ChannelID  string `json:"channel_id"`
-		DeviceType string `json:"device_type"`
-		NamePrefix string `json:"name_prefix"`
-		MaxUses    int    `json:"max_uses"`
-		TTLMinutes int    `json:"ttl_minutes"`
+		TenantID     string `json:"tenant_id"`
+		ChannelID    string `json:"channel_id"`
+		DeviceType   string `json:"device_type"`
+		NamePrefix   string `json:"name_prefix"`
+		MaxUses      int    `json:"max_uses"`
+		TTLMinutes   int    `json:"ttl_minutes"`
+		AllowReclaim *bool  `json:"allow_reclaim"`
+		RequireMTLS  *bool  `json:"require_mtls"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON payload")
@@ -3828,8 +4044,25 @@ func (h *APIHandler) CreateProvisioningToken(w http.ResponseWriter, r *http.Requ
 		req.NamePrefix = "ESP32 Sensor"
 	}
 
-	rawBytes := make([]byte, 12)
-	_, _ = rand.Read(rawBytes)
+	provMode := h.GetProvisioningSecurityMode()
+	allowReclaim := provMode != ProvisioningModeMTLSStrict
+	if req.AllowReclaim != nil {
+		allowReclaim = *req.AllowReclaim
+	}
+	requireMTLS := provMode == ProvisioningModeMTLSStrict
+	if req.RequireMTLS != nil {
+		requireMTLS = *req.RequireMTLS
+	}
+	if provMode == ProvisioningModeTokenOnly && requireMTLS {
+		writeError(w, http.StatusBadRequest, "require_mtls cannot be enabled while PROVISIONING_SECURITY_MODE=token_only")
+		return
+	}
+
+	rawBytes := make([]byte, 24)
+	if _, err := rand.Read(rawBytes); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed generating secure claim token")
+		return
+	}
 	rawToken := "prov_" + hex.EncodeToString(rawBytes)
 	tokenHash := hashDeviceToken(rawToken)
 	tokenPrefix := rawToken[:13] + "••••"
@@ -3839,18 +4072,20 @@ func (h *APIHandler) CreateProvisioningToken(w http.ResponseWriter, r *http.Requ
 	now := time.Now().UTC()
 
 	pt := models.ProvisioningToken{
-		ID:          "pt-" + hex.EncodeToString(idBytes),
-		TokenHash:   tokenHash,
-		TokenPrefix: tokenPrefix,
-		TenantID:    req.TenantID,
-		ChannelID:   strings.TrimSpace(req.ChannelID),
-		DeviceType:  strings.TrimSpace(req.DeviceType),
-		NamePrefix:  strings.TrimSpace(req.NamePrefix),
-		MaxUses:     req.MaxUses,
-		UsesCount:   0,
-		ExpiresAt:   now.Add(time.Duration(req.TTLMinutes) * time.Minute),
-		CreatedBy:   caller.UserID,
-		CreatedAt:   now,
+		ID:           "pt-" + hex.EncodeToString(idBytes),
+		TokenHash:    tokenHash,
+		TokenPrefix:  tokenPrefix,
+		TenantID:     req.TenantID,
+		ChannelID:    strings.TrimSpace(req.ChannelID),
+		DeviceType:   strings.TrimSpace(req.DeviceType),
+		NamePrefix:   strings.TrimSpace(req.NamePrefix),
+		MaxUses:      req.MaxUses,
+		UsesCount:    0,
+		AllowReclaim: allowReclaim,
+		RequireMTLS:  requireMTLS,
+		ExpiresAt:    now.Add(time.Duration(req.TTLMinutes) * time.Minute),
+		CreatedBy:    caller.UserID,
+		CreatedAt:    now,
 	}
 
 	if h.isDBReady() {
@@ -3859,18 +4094,25 @@ func (h *APIHandler) CreateProvisioningToken(w http.ResponseWriter, r *http.Requ
 			chArg = pt.ChannelID
 		}
 		_, err := h.DB.Exec(`
-			INSERT INTO provisioning_tokens (id, token_hash, token_prefix, tenant_id, channel_id, device_type, name_prefix, max_uses, uses_count, expires_at, created_by, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);
-		`, pt.ID, pt.TokenHash, pt.TokenPrefix, pt.TenantID, chArg, pt.DeviceType, pt.NamePrefix, pt.MaxUses, pt.UsesCount, pt.ExpiresAt, pt.CreatedBy, pt.CreatedAt)
+			INSERT INTO provisioning_tokens (id, token_hash, token_prefix, tenant_id, channel_id, device_type, name_prefix, max_uses, uses_count, allow_reclaim, require_mtls, expires_at, created_by, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14);
+		`, pt.ID, pt.TokenHash, pt.TokenPrefix, pt.TenantID, chArg, pt.DeviceType, pt.NamePrefix, pt.MaxUses, pt.UsesCount, pt.AllowReclaim, pt.RequireMTLS, pt.ExpiresAt, pt.CreatedBy, pt.CreatedAt)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed storing provisioning token: %v", err))
 			return
 		}
+	} else {
+		h.mu.Lock()
+		h.memProvTokens[pt.ID] = pt
+		h.mu.Unlock()
 	}
 
-	h.mu.Lock()
-	h.memProvTokens[pt.ID] = pt
-	h.mu.Unlock()
+	h.recordProvisioningAudit(pt.TenantID, "", "provision_token.created", caller.Username, h.resolveClientIP(r), "", map[string]interface{}{
+		"token_id":      pt.ID,
+		"max_uses":      pt.MaxUses,
+		"allow_reclaim": pt.AllowReclaim,
+		"require_mtls":  pt.RequireMTLS,
+	})
 
 	writeJSON(w, http.StatusCreated, map[string]interface{}{
 		"status":             "success",
@@ -3907,14 +4149,14 @@ func (h *APIHandler) ListProvisioningTokens(w http.ResponseWriter, r *http.Reque
 		var err error
 		if caller.Role == "admin" || tenantID != "" {
 			rows, err = h.DB.Query(`
-				SELECT id, token_prefix, tenant_id, COALESCE(channel_id, ''), device_type, COALESCE(name_prefix, ''), max_uses, uses_count, expires_at, COALESCE(created_by, ''), created_at
+				SELECT id, token_prefix, tenant_id, COALESCE(channel_id, ''), device_type, COALESCE(name_prefix, ''), max_uses, uses_count, allow_reclaim, require_mtls, expires_at, COALESCE(created_by, ''), created_at
 				FROM provisioning_tokens
 				WHERE ($1 = '' OR tenant_id::text = $1)
 				ORDER BY created_at DESC;
 			`, tenantID)
 		} else {
 			rows, err = h.DB.Query(`
-				SELECT id, token_prefix, tenant_id, COALESCE(channel_id, ''), device_type, COALESCE(name_prefix, ''), max_uses, uses_count, expires_at, COALESCE(created_by, ''), created_at
+				SELECT id, token_prefix, tenant_id, COALESCE(channel_id, ''), device_type, COALESCE(name_prefix, ''), max_uses, uses_count, allow_reclaim, require_mtls, expires_at, COALESCE(created_by, ''), created_at
 				FROM provisioning_tokens
 				WHERE tenant_id IN (
 					SELECT id FROM tenants WHERE owner_id = $1 OR owner_id = $2 OR (owner_email != '' AND owner_email = $3)
@@ -3927,7 +4169,7 @@ func (h *APIHandler) ListProvisioningTokens(w http.ResponseWriter, r *http.Reque
 			list := make([]models.ProvisioningToken, 0)
 			for rows.Next() {
 				var pt models.ProvisioningToken
-				if err := rows.Scan(&pt.ID, &pt.TokenPrefix, &pt.TenantID, &pt.ChannelID, &pt.DeviceType, &pt.NamePrefix, &pt.MaxUses, &pt.UsesCount, &pt.ExpiresAt, &pt.CreatedBy, &pt.CreatedAt); err == nil {
+				if err := rows.Scan(&pt.ID, &pt.TokenPrefix, &pt.TenantID, &pt.ChannelID, &pt.DeviceType, &pt.NamePrefix, &pt.MaxUses, &pt.UsesCount, &pt.AllowReclaim, &pt.RequireMTLS, &pt.ExpiresAt, &pt.CreatedBy, &pt.CreatedAt); err == nil {
 					list = append(list, pt)
 				}
 			}
@@ -4003,6 +4245,9 @@ func (h *APIHandler) DeleteProvisioningToken(w http.ResponseWriter, r *http.Requ
 	if h.isDBReady() {
 		_, _ = h.DB.Exec("DELETE FROM provisioning_tokens WHERE id = $1", id)
 	}
+	h.recordProvisioningAudit(ownerTenantID, "", "provision_token.revoked", caller.Username, h.resolveClientIP(r), "", map[string]interface{}{
+		"token_id": id,
+	})
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":  "success",
@@ -4011,9 +4256,10 @@ func (h *APIHandler) DeleteProvisioningToken(w http.ResponseWriter, r *http.Requ
 }
 
 // ClaimDevice handles POST /api/v1/devices/claim
-// Exchanges a valid bootstrap claim token for permanent per-device credentials and topic config.
+// Exchanges a valid bootstrap claim token for permanent per-device credentials (token or AWS-style CSR mTLS X.509 certificate).
 func (h *APIHandler) ClaimDevice(w http.ResponseWriter, r *http.Request) {
-	if h.claimLimiter != nil && !h.claimLimiter.allow(getClientIP(r)) {
+	clientIP := h.resolveClientIP(r)
+	if !h.checkClaimRateLimit(r) {
 		writeError(w, http.StatusTooManyRequests, "Too many device claim attempts. Please retry later.")
 		return
 	}
@@ -4030,54 +4276,31 @@ func (h *APIHandler) ClaimDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tokenHash := hashDeviceToken(claimToken)
-	now := time.Now().UTC()
-	var pt models.ProvisioningToken
-	claimed := false
-
-	if h.isDBReady() {
-		err := h.DB.QueryRow(`
-			UPDATE provisioning_tokens
-			SET uses_count = uses_count + 1
-			WHERE token_hash = $1 AND uses_count < max_uses AND expires_at > NOW()
-			RETURNING id, token_prefix, tenant_id, COALESCE(channel_id, ''), device_type, COALESCE(name_prefix, ''), max_uses, uses_count, expires_at, COALESCE(created_by, ''), created_at;
-		`, tokenHash).Scan(
-			&pt.ID, &pt.TokenPrefix, &pt.TenantID, &pt.ChannelID, &pt.DeviceType, &pt.NamePrefix,
-			&pt.MaxUses, &pt.UsesCount, &pt.ExpiresAt, &pt.CreatedBy, &pt.CreatedAt,
-		)
-		if err == nil {
-			claimed = true
-		}
-	}
-
-	if !claimed {
-		h.mu.Lock()
-		for id, memPT := range h.memProvTokens {
-			if hmac.Equal([]byte(memPT.TokenHash), []byte(tokenHash)) {
-				if memPT.ExpiresAt.Before(now) {
-					h.mu.Unlock()
-					writeError(w, http.StatusUnauthorized, "Provisioning claim token has expired")
-					return
-				}
-				if memPT.UsesCount >= memPT.MaxUses {
-					h.mu.Unlock()
-					writeError(w, http.StatusUnauthorized, "Provisioning claim token has reached its maximum uses")
-					return
-				}
-				memPT.UsesCount++
-				h.memProvTokens[id] = memPT
-				pt = memPT
-				claimed = true
-				break
-			}
-		}
-		h.mu.Unlock()
-	}
-
-	if !claimed {
-		writeError(w, http.StatusUnauthorized, "Invalid, expired, or exhausted provisioning claim token")
+	provMode := h.GetProvisioningSecurityMode()
+	csrPEM := strings.TrimSpace(req.CSRPEM)
+	if provMode == ProvisioningModeTokenOnly && csrPEM != "" {
+		writeError(w, http.StatusBadRequest, "CSR/mTLS provisioning is disabled while PROVISIONING_SECURITY_MODE=token_only")
 		return
 	}
+	if provMode == ProvisioningModeMTLSStrict && csrPEM == "" {
+		writeError(w, http.StatusBadRequest, "csr_pem is required when PROVISIONING_SECURITY_MODE=mtls_strict")
+		return
+	}
+
+	validatedCSR := false
+	if csrPEM != "" {
+		if _, csrErr := ParseAndValidateCSR(csrPEM); csrErr != nil {
+			h.recordProvisioningAudit("", req.DeviceID, "device.claim_failed", "device", clientIP, req.HardwareID, map[string]interface{}{
+				"reason": csrErr.Error(),
+			})
+			writeError(w, http.StatusBadRequest, csrErr.Error())
+			return
+		}
+		validatedCSR = true
+	}
+
+	tokenHash := hashDeviceToken(claimToken)
+	now := time.Now().UTC()
 
 	deviceID := sanitizeDeviceID(req.DeviceID)
 	if deviceID == "" && strings.TrimSpace(req.HardwareID) != "" {
@@ -4092,18 +4315,266 @@ func (h *APIHandler) ClaimDevice(w http.ResponseWriter, r *http.Request) {
 		deviceID = "esp32-" + hex.EncodeToString(randSuffix)
 	}
 
-	// Prevent a different hardware unit from overwriting an already-claimed device_id in this workspace
-	if existingDev, err := h.resolveDeviceForTenant(pt.TenantID, deviceID); err == nil && existingDev != nil {
-		var metaMap map[string]interface{}
-		_ = json.Unmarshal(existingDev.Metadata, &metaMap)
-		existingHW, _ := metaMap["hardware_id"].(string)
-		incomingHW := strings.TrimSpace(req.HardwareID)
-		if existingDev.AuthTokenHash != "" && (existingHW == "" || incomingHW == "" || !strings.EqualFold(existingHW, incomingHW)) {
-			writeError(w, http.StatusConflict, "Conflict: device_id is already provisioned to a different hardware unit in this workspace")
+	incomingHW := strings.TrimSpace(req.HardwareID)
+	var pt models.ProvisioningToken
+	var dev models.Device
+	var rawDeviceToken string
+	var certRec *models.DeviceCertificate
+	var caCertPEM string
+
+	if h.isDBReady() {
+		tx, err := h.DB.Begin()
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed starting provisioning transaction: %v", err))
 			return
 		}
+		defer func() { _ = tx.Rollback() }()
+
+		err = tx.QueryRow(`
+			SELECT id, token_prefix, tenant_id, COALESCE(channel_id, ''), device_type, COALESCE(name_prefix, ''), max_uses, uses_count, allow_reclaim, require_mtls, expires_at, COALESCE(created_by, ''), created_at
+			FROM provisioning_tokens
+			WHERE token_hash = $1
+			FOR UPDATE;
+		`, tokenHash).Scan(
+			&pt.ID, &pt.TokenPrefix, &pt.TenantID, &pt.ChannelID, &pt.DeviceType, &pt.NamePrefix,
+			&pt.MaxUses, &pt.UsesCount, &pt.AllowReclaim, &pt.RequireMTLS, &pt.ExpiresAt, &pt.CreatedBy, &pt.CreatedAt,
+		)
+		if err != nil {
+			h.recordProvisioningAudit("", deviceID, "device.claim_failed", "device", clientIP, incomingHW, map[string]interface{}{
+				"reason": "invalid_token",
+			})
+			writeError(w, http.StatusUnauthorized, "Invalid, expired, or exhausted provisioning claim token")
+			return
+		}
+		if pt.ExpiresAt.Before(now) {
+			h.recordProvisioningAudit(pt.TenantID, deviceID, "device.claim_failed", "device", clientIP, incomingHW, map[string]interface{}{
+				"token_id": pt.ID,
+				"reason":   "token_expired",
+			})
+			writeError(w, http.StatusUnauthorized, "Provisioning claim token has expired")
+			return
+		}
+		if pt.UsesCount >= pt.MaxUses {
+			h.recordProvisioningAudit(pt.TenantID, deviceID, "device.claim_failed", "device", clientIP, incomingHW, map[string]interface{}{
+				"token_id": pt.ID,
+				"reason":   "token_exhausted",
+			})
+			writeError(w, http.StatusUnauthorized, "Provisioning claim token has reached its maximum uses")
+			return
+		}
+		if pt.RequireMTLS && !validatedCSR {
+			writeError(w, http.StatusBadRequest, "This provisioning claim token requires csr_pem for mTLS certificate onboarding")
+			return
+		}
+
+		// Conflict, revocation, and re-claim checks inside the transaction before consuming token uses
+		var existingAuthHash, existingStatus string
+		var existingMetaBytes []byte
+		var existingRevAt sql.NullTime
+		exErr := tx.QueryRow(`
+			SELECT COALESCE(auth_token_hash, ''), status, revoked_at, metadata
+			FROM devices
+			WHERE tenant_id::text = $1 AND device_id = $2
+			FOR UPDATE;
+		`, pt.TenantID, deviceID).Scan(&existingAuthHash, &existingStatus, &existingRevAt, &existingMetaBytes)
+		if exErr == nil {
+			if existingRevAt.Valid || strings.EqualFold(existingStatus, "revoked") {
+				h.recordProvisioningAudit(pt.TenantID, deviceID, "device.claim_blocked", "device", clientIP, incomingHW, map[string]interface{}{
+					"reason": "device_revoked",
+				})
+				writeError(w, http.StatusForbidden, "Forbidden: device provisioning has been revoked; restore or delete the device first")
+				return
+			}
+			var metaMap map[string]interface{}
+			_ = json.Unmarshal(existingMetaBytes, &metaMap)
+			existingHW, _ := metaMap["hardware_id"].(string)
+			if !pt.AllowReclaim {
+				h.recordProvisioningAudit(pt.TenantID, deviceID, "device.claim_blocked", "device", clientIP, incomingHW, map[string]interface{}{
+					"reason": "reclaim_disallowed",
+				})
+				writeError(w, http.StatusConflict, "Conflict: device_id is already provisioned and token does not allow re-claiming")
+				return
+			}
+			if (existingAuthHash != "" || existingStatus != "") && (existingHW == "" || incomingHW == "" || !strings.EqualFold(existingHW, incomingHW)) {
+				h.recordProvisioningAudit(pt.TenantID, deviceID, "device.claim_blocked", "device", clientIP, incomingHW, map[string]interface{}{
+					"reason": "hardware_id_mismatch",
+				})
+				writeError(w, http.StatusConflict, "Conflict: device_id is already provisioned to a different hardware unit in this workspace")
+				return
+			}
+		}
+
+		dev, rawDeviceToken = h.buildClaimedDeviceRecord(pt, req, deviceID, validatedCSR, now)
+
+		var chArg interface{}
+		if dev.ChannelID != "" {
+			chArg = dev.ChannelID
+		}
+		_, err = tx.Exec(`
+			INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_mode, auth_token, auth_token_hash, auth_token_enc, firmware_version, metadata, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, 'offline', $6, $7, $8, $9, $10, $11, $12, $13)
+			ON CONFLICT (tenant_id, device_id) DO UPDATE SET
+				channel_id = COALESCE(EXCLUDED.channel_id, devices.channel_id),
+				name = EXCLUDED.name,
+				device_type = EXCLUDED.device_type,
+				auth_mode = EXCLUDED.auth_mode,
+				auth_token = EXCLUDED.auth_token,
+				auth_token_hash = EXCLUDED.auth_token_hash,
+				auth_token_enc = EXCLUDED.auth_token_enc,
+				firmware_version = EXCLUDED.firmware_version,
+				metadata = EXCLUDED.metadata,
+				updated_at = NOW();
+		`, dev.TenantID, chArg, dev.DeviceID, dev.Name, dev.DeviceType, dev.AuthMode, dev.AuthToken, dev.AuthTokenHash, dev.AuthTokenEnc, dev.FirmwareVersion, string(dev.Metadata), now, now)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed persisting claimed device: %v", err))
+			return
+		}
+
+		if _, err := tx.Exec(`UPDATE provisioning_tokens SET uses_count = uses_count + 1 WHERE id = $1`, pt.ID); err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed consuming provisioning token: %v", err))
+			return
+		}
+
+		if err := tx.Commit(); err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed committing provisioning claim: %v", err))
+			return
+		}
+	} else {
+		// In-memory-only mode (when PostgreSQL is disconnected / unit tests)
+		h.mu.Lock()
+		var matchedID string
+		for id, memPT := range h.memProvTokens {
+			if hmac.Equal([]byte(memPT.TokenHash), []byte(tokenHash)) {
+				matchedID = id
+				pt = memPT
+				break
+			}
+		}
+		if matchedID == "" {
+			h.mu.Unlock()
+			h.recordProvisioningAudit("", deviceID, "device.claim_failed", "device", clientIP, incomingHW, map[string]interface{}{
+				"reason": "invalid_token",
+			})
+			writeError(w, http.StatusUnauthorized, "Invalid, expired, or exhausted provisioning claim token")
+			return
+		}
+		if pt.ExpiresAt.Before(now) {
+			h.mu.Unlock()
+			writeError(w, http.StatusUnauthorized, "Provisioning claim token has expired")
+			return
+		}
+		if pt.UsesCount >= pt.MaxUses {
+			h.mu.Unlock()
+			writeError(w, http.StatusUnauthorized, "Provisioning claim token has reached its maximum uses")
+			return
+		}
+		if pt.RequireMTLS && !validatedCSR {
+			h.mu.Unlock()
+			writeError(w, http.StatusBadRequest, "This provisioning claim token requires csr_pem for mTLS certificate onboarding")
+			return
+		}
+
+		if existingDev, exists := h.memDevices[deviceKey(pt.TenantID, deviceID)]; exists {
+			if existingDev.RevokedAt != nil || strings.EqualFold(existingDev.Status, "revoked") {
+				h.mu.Unlock()
+				writeError(w, http.StatusForbidden, "Forbidden: device provisioning has been revoked; restore or delete the device first")
+				return
+			}
+			var metaMap map[string]interface{}
+			_ = json.Unmarshal(existingDev.Metadata, &metaMap)
+			existingHW, _ := metaMap["hardware_id"].(string)
+			if !pt.AllowReclaim {
+				h.mu.Unlock()
+				writeError(w, http.StatusConflict, "Conflict: device_id is already provisioned and token does not allow re-claiming")
+				return
+			}
+			if (existingDev.AuthTokenHash != "" || existingDev.AuthMode == "mtls") && (existingHW == "" || incomingHW == "" || !strings.EqualFold(existingHW, incomingHW)) {
+				h.mu.Unlock()
+				writeError(w, http.StatusConflict, "Conflict: device_id is already provisioned to a different hardware unit in this workspace")
+				return
+			}
+		}
+
+		dev, rawDeviceToken = h.buildClaimedDeviceRecord(pt, req, deviceID, validatedCSR, now)
+		pt.UsesCount++
+		h.memProvTokens[matchedID] = pt
+		h.memDevices[deviceKey(dev.TenantID, dev.DeviceID)] = dev
+		h.mu.Unlock()
 	}
 
+	if validatedCSR {
+		parsedReq, err := ParseAndValidateCSR(csrPEM)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		issued, caPEM, err := h.issueDeviceCertificate(dev.TenantID, dev.DeviceID, parsedReq)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed issuing mTLS client certificate: %v", err))
+			return
+		}
+		certRec = issued
+		caCertPEM = caPEM
+
+		h.mu.Lock()
+		k := deviceKey(dev.TenantID, dev.DeviceID)
+		dev.CertFingerprint = certRec.FingerprintSHA256
+		exp := certRec.NotAfter
+		dev.CertExpiresAt = &exp
+		h.memDevices[k] = dev
+		h.mu.Unlock()
+
+		h.syncDeviceMTLSIdentity(dev.TenantID, dev.DeviceID)
+		h.recordProvisioningAudit(dev.TenantID, dev.DeviceID, "device.claimed_mtls", dev.DeviceID, clientIP, incomingHW, map[string]interface{}{
+			"token_id":      pt.ID,
+			"serial_number": certRec.SerialNumber,
+			"fingerprint":   certRec.FingerprintSHA256,
+			"not_after":     certRec.NotAfter.Format(time.RFC3339),
+		})
+	} else {
+		h.mu.Lock()
+		h.memDevices[deviceKey(dev.TenantID, dev.DeviceID)] = dev
+		h.mu.Unlock()
+
+		h.syncDeviceMQTTCredentials(dev.TenantID, dev.DeviceID, rawDeviceToken)
+		h.recordProvisioningAudit(dev.TenantID, dev.DeviceID, "device.claimed_token", dev.DeviceID, clientIP, incomingHW, map[string]interface{}{
+			"token_id": pt.ID,
+		})
+	}
+
+	resp := map[string]interface{}{
+		"status":           "provisioned",
+		"auth_mode":        dev.AuthMode,
+		"tenant_id":        dev.TenantID,
+		"channel_id":       dev.ChannelID,
+		"device_id":        dev.DeviceID,
+		"name":             dev.Name,
+		"device_type":      dev.DeviceType,
+		"firmware_version": dev.FirmwareVersion,
+		"mqtt": map[string]string{
+			"username":        fmt.Sprintf("%s:%s", dev.TenantID, dev.DeviceID),
+			"telemetry_topic": fmt.Sprintf("tenants/%s/devices/%s/telemetry", dev.TenantID, dev.DeviceID),
+			"command_topic":   fmt.Sprintf("tenants/%s/devices/%s/commands", dev.TenantID, dev.DeviceID),
+			"ack_topic":       fmt.Sprintf("tenants/%s/devices/%s/command_ack", dev.TenantID, dev.DeviceID),
+			"status_topic":    fmt.Sprintf("tenants/%s/devices/%s/status", dev.TenantID, dev.DeviceID),
+		},
+		"http_ingest_url": fmt.Sprintf("/api/v1/devices/%s/telemetry", dev.DeviceID),
+	}
+	if validatedCSR && certRec != nil {
+		resp["certificate_pem"] = certRec.CertPEM
+		resp["ca_certificate_pem"] = caCertPEM
+		resp["cert_serial"] = certRec.SerialNumber
+		resp["cert_fingerprint"] = certRec.FingerprintSHA256
+		resp["cert_expires_at"] = certRec.NotAfter.Format(time.RFC3339)
+		resp["subject_cn"] = certRec.SubjectCN
+	} else {
+		resp["auth_token"] = rawDeviceToken
+	}
+
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+func (h *APIHandler) buildClaimedDeviceRecord(pt models.ProvisioningToken, req models.ClaimDeviceRequest, deviceID string, isMTLS bool, now time.Time) (models.Device, string) {
 	deviceName := strings.TrimSpace(req.Name)
 	if deviceName == "" {
 		prefix := strings.TrimSpace(pt.NamePrefix)
@@ -4130,21 +4601,31 @@ func (h *APIHandler) ClaimDevice(w http.ResponseWriter, r *http.Request) {
 		firmwareVer = "v1.0.0"
 	}
 
-	rawTokenBytes := make([]byte, 16)
-	_, _ = rand.Read(rawTokenBytes)
-	rawDeviceToken := fmt.Sprintf("dev_tok_%x", rawTokenBytes)
-	deviceTokenHash := hashDeviceToken(rawDeviceToken)
-	deviceTokenEnc := h.encryptDeviceToken(rawDeviceToken)
-	maskedDeviceToken := maskDeviceToken(rawDeviceToken)
+	authMode := "token"
+	var rawDeviceToken, maskedDeviceToken, deviceTokenHash, deviceTokenEnc string
+	if isMTLS {
+		authMode = "mtls"
+	} else {
+		rawTokenBytes := make([]byte, 24)
+		_, _ = rand.Read(rawTokenBytes)
+		rawDeviceToken = fmt.Sprintf("dev_tok_%x", rawTokenBytes)
+		deviceTokenHash = hashDeviceToken(rawDeviceToken)
+		deviceTokenEnc = h.encryptDeviceToken(rawDeviceToken)
+		maskedDeviceToken = maskDeviceToken(rawDeviceToken)
+	}
 
+	provVia := "claim_token"
+	if isMTLS {
+		provVia = "claim_csr_mtls"
+	}
 	metaBytes, _ := json.Marshal(map[string]interface{}{
-		"hardware_id":       strings.TrimSpace(req.HardwareID),
-		"provisioned_via":   "claim_token",
-		"provisioning_id":   pt.ID,
-		"provisioned_at":    now.Format(time.RFC3339),
+		"hardware_id":     strings.TrimSpace(req.HardwareID),
+		"provisioned_via": provVia,
+		"provisioning_id": pt.ID,
+		"provisioned_at":  now.Format(time.RFC3339),
 	})
 
-	dev := models.Device{
+	return models.Device{
 		ID:              deviceID,
 		TenantID:        pt.TenantID,
 		ChannelID:       pt.ChannelID,
@@ -4152,6 +4633,7 @@ func (h *APIHandler) ClaimDevice(w http.ResponseWriter, r *http.Request) {
 		Name:            deviceName,
 		DeviceType:      deviceType,
 		Status:          "offline",
+		AuthMode:        authMode,
 		AuthToken:       maskedDeviceToken,
 		AuthTokenHash:   deviceTokenHash,
 		AuthTokenEnc:    deviceTokenEnc,
@@ -4159,56 +4641,7 @@ func (h *APIHandler) ClaimDevice(w http.ResponseWriter, r *http.Request) {
 		Metadata:        metaBytes,
 		CreatedAt:       now,
 		UpdatedAt:       now,
-	}
-
-	if h.isDBReady() {
-		var chArg interface{}
-		if dev.ChannelID != "" {
-			chArg = dev.ChannelID
-		}
-		_, err := h.DB.Exec(`
-			INSERT INTO devices (tenant_id, channel_id, device_id, name, device_type, status, auth_token, auth_token_hash, auth_token_enc, firmware_version, metadata, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, 'offline', $6, $7, $8, $9, $10, $11, $12)
-			ON CONFLICT (tenant_id, device_id) DO UPDATE SET
-				channel_id = COALESCE(EXCLUDED.channel_id, devices.channel_id),
-				name = EXCLUDED.name,
-				device_type = EXCLUDED.device_type,
-				auth_token = EXCLUDED.auth_token,
-				auth_token_hash = EXCLUDED.auth_token_hash,
-				auth_token_enc = EXCLUDED.auth_token_enc,
-				firmware_version = EXCLUDED.firmware_version,
-				metadata = EXCLUDED.metadata,
-				updated_at = NOW();
-		`, dev.TenantID, chArg, dev.DeviceID, dev.Name, dev.DeviceType, maskedDeviceToken, deviceTokenHash, deviceTokenEnc, dev.FirmwareVersion, string(dev.Metadata), now, now)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed persisting claimed device: %v", err))
-			return
-		}
-	}
-
-	h.mu.Lock()
-	h.memDevices[deviceKey(dev.TenantID, dev.DeviceID)] = dev
-	h.mu.Unlock()
-
-	h.syncDeviceMQTTCredentials(dev.TenantID, dev.DeviceID, rawDeviceToken)
-
-	writeJSON(w, http.StatusCreated, map[string]interface{}{
-		"status":           "provisioned",
-		"tenant_id":        dev.TenantID,
-		"channel_id":       dev.ChannelID,
-		"device_id":        dev.DeviceID,
-		"name":             dev.Name,
-		"device_type":      dev.DeviceType,
-		"auth_token":       rawDeviceToken,
-		"firmware_version": dev.FirmwareVersion,
-		"mqtt": map[string]string{
-			"telemetry_topic": fmt.Sprintf("tenants/%s/devices/%s/telemetry", dev.TenantID, dev.DeviceID),
-			"command_topic":   fmt.Sprintf("tenants/%s/devices/%s/commands", dev.TenantID, dev.DeviceID),
-			"ack_topic":       fmt.Sprintf("tenants/%s/devices/%s/command_ack", dev.TenantID, dev.DeviceID),
-			"status_topic":    fmt.Sprintf("tenants/%s/devices/%s/status", dev.TenantID, dev.DeviceID),
-		},
-		"http_ingest_url": fmt.Sprintf("/api/v1/devices/%s/telemetry", dev.DeviceID),
-	})
+	}, rawDeviceToken
 }
 
 // evaluateCondition dynamically checks the rule operator and threshold against a numerical value.
@@ -4572,7 +5005,7 @@ func (h *APIHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Enforce IP-based rate limiting on authentication attempts (via Redis distributed engine or in-memory fallback)
-	clientIP := getClientIP(r)
+	clientIP := h.resolveClientIP(r)
 	if h.redisCache != nil {
 		allowed, remaining, _ := h.redisCache.CheckRateLimit("login:"+clientIP, 20, 1*time.Minute)
 		w.Header().Set("X-RateLimit-Limit", "20")

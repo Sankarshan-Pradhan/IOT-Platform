@@ -106,6 +106,11 @@ services:
       CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-*}"
       PUBLIC_SERVER_URL: "${PUBLIC_SERVER_URL:-}"
       FRONTEND_URL: "${FRONTEND_URL:-http://localhost:3000}"
+      PROVISIONING_SECURITY_MODE: "${PROVISIONING_SECURITY_MODE:-hybrid}"
+      DEVICE_CERT_TTL_DAYS: "${DEVICE_CERT_TTL_DAYS:-90}"
+      DEVICE_TOKEN_ENC_KEY: "${DEVICE_TOKEN_ENC_KEY:-}"
+      DEVICE_CA_DIR: "/app/data/certs"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
       ALLOW_AUTO_PROVISION: "${ALLOW_AUTO_PROVISION:-false}"
       REQUIRE_MQTT_DEVICE_TOKEN: "${REQUIRE_MQTT_DEVICE_TOKEN:-false}"
       MAX_TELEMETRY_RECORDS: "${MAX_TELEMETRY_RECORDS:-10000}"
@@ -113,6 +118,7 @@ services:
     volumes:
       - ./infra/fcm:/etc/fcm:ro
       - firmware_data:/app/data/firmware
+      - ca_data:/app/data/certs
     ports:
       - "8080:8080"
     healthcheck:
@@ -143,6 +149,7 @@ volumes:
   mosquitto_data:
   redis_data:
   firmware_data:
+  ca_data:
 
 
 networks:
