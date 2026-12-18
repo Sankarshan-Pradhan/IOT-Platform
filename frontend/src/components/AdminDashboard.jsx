@@ -25,22 +25,23 @@ import {
   Phone,
   ExternalLink,
   HardDrive,
-  FileText,
-  Download
+  Ban,
+  ShieldAlert,
+  KeyRound
 } from 'lucide-react';
+import AccountSecurityModal from './AccountSecurityModal';
 import { 
   fetchHealth, 
   fetchUsers, 
   deleteUser,
   fetchTelemetryStats,
   triggerTelemetryPrune,
-  fetchProvisioningConfig,
-  fetchProvisioningAuditLogs,
-  getDeviceCACertDownloadUrl,
-  getProvisioningCRLDownloadUrl
+  updateUserStatus,
+  revokeUserSessions,
+  fetchAuthAuditLogs
 } from '../api';
 
-export default function AdminDashboard({ currentUser, onLogout, onForwardToUser }) {
+export default function AdminDashboard({ currentUser, onLogout, onUserUpdated, onForwardToUser }) {
   const [isSidebarOpenMobile, setIsSidebarOpenMobile] = useState(false);
 
   // User management states
@@ -58,10 +59,10 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
   const [telemetryStats, setTelemetryStats] = useState(null);
   const [isPruning, setIsPruning] = useState(false);
   const [usersLoadError, setUsersLoadError] = useState('');
-  const [provConfig, setProvConfig] = useState(null);
-  const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
-  const [auditEvents, setAuditEvents] = useState([]);
-  const [isLoadingAudit, setIsLoadingAudit] = useState(false);
+  const [isSecurityModalOpen, setIsSecurityModalOpen] = useState(false);
+  const [isAuthAuditModalOpen, setIsAuthAuditModalOpen] = useState(false);
+  const [authAuditEvents, setAuthAuditEvents] = useState([]);
+  const [isLoadingAuthAudit, setIsLoadingAuthAudit] = useState(false);
 
   const handleCopy = (text) => {
     navigator.clipboard.writeText(text);
@@ -87,12 +88,11 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
     setIsRefreshing(true);
     setUsersLoadError('');
     try {
-      // Fetch system health, users, telemetry stats, and provisioning PKI config concurrently
-      const [h, usersResult, stats, pCfg] = await Promise.all([
+      // Fetch system health, users, and telemetry stats concurrently
+      const [h, usersResult, stats] = await Promise.all([
         fetchHealth(),
         fetchUsers({ throwOnError: true }).catch((err) => ({ __error: err.message || 'Failed to load users' })),
         fetchTelemetryStats(),
-        fetchProvisioningConfig(),
       ]);
 
       if (h) setHealth(h);
@@ -102,7 +102,6 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
         setUserList(usersResult);
       }
       if (stats) setTelemetryStats(stats);
-      if (pCfg) setProvConfig(pCfg);
     } catch (err) {
       console.warn('[AdminDashboard] Error loading admin data:', err);
       setUsersLoadError(err.message || 'Error loading admin data');
@@ -110,17 +109,6 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
       setIsRefreshing(false);
     }
   }, []);
-
-  const handleOpenProvAudit = async () => {
-    setIsAuditModalOpen(true);
-    setIsLoadingAudit(true);
-    try {
-      const list = await fetchProvisioningAuditLogs('', '');
-      setAuditEvents(list);
-    } finally {
-      setIsLoadingAudit(false);
-    }
-  };
 
   // Initial load once on mount
   useEffect(() => {
@@ -161,6 +149,55 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
       setTimeout(() => setToastMessage(null), 5000);
     } finally {
       setIsDeleting(false);
+    }
+  };
+
+  const handleToggleUserStatus = async (targetUser) => {
+    const nextStatus = targetUser.status === 'suspended' ? 'active' : 'suspended';
+    try {
+      await updateUserStatus(targetUser.id, nextStatus);
+      setUserList((prev) =>
+        prev.map((u) => (u.id === targetUser.id ? { ...u, status: nextStatus } : u))
+      );
+      setToastMessage({
+        type: 'success',
+        text: `User @${targetUser.username} is now ${nextStatus}.`,
+      });
+      setTimeout(() => setToastMessage(null), 4000);
+    } catch (err) {
+      setToastMessage({
+        type: 'error',
+        text: err.message || 'Could not update user status.',
+      });
+      setTimeout(() => setToastMessage(null), 4000);
+    }
+  };
+
+  const handleRevokeUserSessions = async (targetUser) => {
+    try {
+      await revokeUserSessions(targetUser.id);
+      setToastMessage({
+        type: 'success',
+        text: `All active sessions revoked for @${targetUser.username}.`,
+      });
+      setTimeout(() => setToastMessage(null), 4000);
+    } catch (err) {
+      setToastMessage({
+        type: 'error',
+        text: err.message || 'Could not revoke user sessions.',
+      });
+      setTimeout(() => setToastMessage(null), 4000);
+    }
+  };
+
+  const handleOpenAuthAudit = async () => {
+    setIsAuthAuditModalOpen(true);
+    setIsLoadingAuthAudit(true);
+    try {
+      const list = await fetchAuthAuditLogs();
+      setAuthAuditEvents(list);
+    } finally {
+      setIsLoadingAuthAudit(false);
     }
   };
 
@@ -340,15 +377,15 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
                 </div>
               )}
 
-              {/* Provisioning Security / PKI Audit Button */}
+              {/* Auth Audit Log Button */}
               <button
                 type="button"
-                onClick={handleOpenProvAudit}
-                className="h-8 px-2.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-xs font-semibold text-emerald-800 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                title="View platform Provisioning Security mode, Device CA & Audit Log"
+                onClick={handleOpenAuthAudit}
+                className="h-8 px-2.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200 text-xs font-semibold text-amber-900 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                title="View Authentication & Mobile OTP Security Audit Log"
               >
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 flex-shrink-0" />
-                <span className="font-mono text-[11px]">PKI: {provConfig?.provisioning_mode || 'hybrid'}</span>
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-600 flex-shrink-0" />
+                <span className="hidden sm:inline">Auth Audit</span>
               </button>
 
               {/* Manual Refresh Button */}
@@ -365,12 +402,22 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
                 <span className="hidden sm:inline font-semibold">Refresh</span>
               </button>
 
-              {/* Admin profile & Sign Out */}
+              {/* Admin profile, Security & Sign Out */}
               <div className="flex items-center gap-2 pl-2 border-l border-slate-200">
                 <div className="hidden sm:block text-right">
                   <div className="text-xs font-bold text-slate-900 leading-tight whitespace-nowrap">{currentUser?.name || 'Administrator'}</div>
                   <div className="text-[10px] font-mono text-slate-400 leading-tight">@{currentUser?.username || 'admin'}</div>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => setIsSecurityModalOpen(true)}
+                  className="h-8 px-2.5 rounded-xl bg-white hover:bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold inline-flex items-center gap-1 transition-colors shadow-xs cursor-pointer whitespace-nowrap"
+                  title="Profile, Password & Active Sessions"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">Security</span>
+                </button>
 
                 <button
                   type="button"
@@ -643,24 +690,41 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
                                 <div className="flex items-center gap-1.5 text-slate-500 text-[11px]">
                                   <Phone className="w-3.5 h-3.5 text-slate-400 flex-shrink-0" />
                                   <span>{user.mobile || '—'}</span>
+                                  {user.mobile_verified && (
+                                    <span className="px-1.5 py-0.2 rounded-full text-[9px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                      OTP Verified
+                                    </span>
+                                  )}
+                                  {user.auth_provider === 'google' && (
+                                    <span className="px-1.5 py-0.2 rounded-full text-[9px] font-bold bg-sky-100 text-sky-800 border border-sky-200">
+                                      Google
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                             </td>
 
-                            {/* 3. Role pill */}
+                            {/* 3. Role & status pill */}
                             <td className="px-6 py-4">
-                              <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                                isUserAdmin
-                                  ? 'bg-amber-100 text-amber-800 border border-amber-300'
-                                  : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                              }`}>
-                                {isUserAdmin ? (
-                                  <Shield className="w-3 h-3 text-amber-600" />
-                                ) : (
-                                  <UserCheck className="w-3 h-3 text-emerald-600" />
+                              <div className="flex flex-col items-start gap-1">
+                                <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                                  isUserAdmin
+                                    ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                    : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                }`}>
+                                  {isUserAdmin ? (
+                                    <Shield className="w-3 h-3 text-amber-600" />
+                                  ) : (
+                                    <UserCheck className="w-3 h-3 text-emerald-600" />
+                                  )}
+                                  <span>{user.role}</span>
+                                </span>
+                                {user.status === 'suspended' && (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-rose-100 text-rose-800 border border-rose-200">
+                                    Suspended
+                                  </span>
                                 )}
-                                <span>{user.role}</span>
-                              </span>
+                              </div>
                             </td>
 
                             {/* 4. Workspaces */}
@@ -707,18 +771,48 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
                                     <span>Protected</span>
                                   </span>
                                 ) : (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setUserToDeleteModal(user);
-                                    }}
-                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 hover:text-rose-800 border border-rose-200 text-xs font-bold transition-colors shadow-xs cursor-pointer"
-                                    title={`Remove user ${user.name}`}
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-                                    <span>Remove</span>
-                                  </button>
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleRevokeUserSessions(user);
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 text-xs font-semibold transition-colors cursor-pointer"
+                                      title={`Revoke active sessions for ${user.name}`}
+                                    >
+                                      <KeyRound className="w-3.5 h-3.5" />
+                                      <span>Revoke</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleToggleUserStatus(user);
+                                      }}
+                                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                                        user.status === 'suspended'
+                                          ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-200'
+                                          : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+                                      }`}
+                                      title={user.status === 'suspended' ? 'Reactivate account' : 'Suspend account'}
+                                    >
+                                      <Ban className="w-3.5 h-3.5" />
+                                      <span>{user.status === 'suspended' ? 'Activate' : 'Suspend'}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setUserToDeleteModal(user);
+                                      }}
+                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 hover:text-rose-800 border border-rose-200 text-xs font-bold transition-colors shadow-xs cursor-pointer"
+                                      title={`Remove user ${user.name}`}
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                                      <span>Remove</span>
+                                    </button>
+                                  </>
                                 )}
                               </div>
                             </td>
@@ -829,67 +923,53 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
         </div>
       )}
 
-      {/* Admin Provisioning Security, Device CA & Audit Modal */}
-      {isAuditModalOpen && (
+      {/* 4. Authentication Security Audit Trail Modal */}
+      {isAuthAuditModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-2xl w-full p-5 space-y-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <ShieldCheck className="w-5 h-5 text-emerald-600" />
+                <ShieldAlert className="w-5 h-5 text-amber-600" />
                 <div>
-                  <h4 className="text-sm font-bold text-slate-900">Provisioning Security &amp; Audit Trail</h4>
-                  <p className="text-[11px] text-slate-500 font-mono">
-                    Mode: {provConfig?.provisioning_mode || 'hybrid'} | CA Ready: {provConfig?.ca_available ? 'YES' : 'NO'} ({provConfig?.cert_ttl_days || 90}d TTL)
+                  <h4 className="text-sm font-bold text-slate-900">Authentication &amp; Mobile OTP Security Log</h4>
+                  <p className="text-[11px] text-slate-500">
+                    Recent sign-ins, mobile OTP verifications, lockouts, and session revocations
                   </p>
                 </div>
               </div>
-              <button type="button" onClick={() => setIsAuditModalOpen(false)} className="p-1 text-slate-400 hover:text-slate-700">
+              <button
+                type="button"
+                onClick={() => setIsAuthAuditModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <a
-                href={getDeviceCACertDownloadUrl()}
-                target="_blank"
-                rel="noreferrer"
-                className="px-3 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5"
-              >
-                <Download className="w-3.5 h-3.5 text-emerald-600" />
-                <span>Download Device CA (.crt)</span>
-              </a>
-              <a
-                href={getProvisioningCRLDownloadUrl()}
-                target="_blank"
-                rel="noreferrer"
-                className="px-3 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5"
-              >
-                <Download className="w-3.5 h-3.5 text-amber-600" />
-                <span>Download CRL (.pem)</span>
-              </a>
-            </div>
-
-            {isLoadingAudit ? (
-              <p className="text-xs text-slate-500 py-6 text-center">Loading platform provisioning audit events...</p>
-            ) : auditEvents.length === 0 ? (
-              <p className="text-xs text-slate-500 py-6 text-center">No provisioning or certificate events recorded yet.</p>
+            {isLoadingAuthAudit ? (
+              <p className="text-xs text-slate-500 py-6 text-center">Loading authentication audit logs...</p>
+            ) : authAuditEvents.length === 0 ? (
+              <p className="text-xs text-slate-500 py-6 text-center">No authentication security events recorded yet.</p>
             ) : (
               <div className="space-y-2 max-h-80 overflow-y-auto">
-                {auditEvents.map((ev) => (
-                  <div key={ev.id} className="p-3 rounded-xl border border-slate-200 bg-slate-50 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                {authAuditEvents.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="p-3 rounded-xl border border-slate-200 bg-slate-50 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
                     <div className="space-y-0.5">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="px-2 py-0.5 rounded-md font-mono text-[10px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                        <span className="px-2 py-0.5 rounded-md font-mono text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
                           {ev.event_type}
                         </span>
-                        {ev.device_id && <span className="font-mono font-bold text-slate-800">{ev.device_id}</span>}
-                        {ev.actor && <span className="text-[11px] text-slate-500">by {ev.actor}</span>}
+                        {ev.username && <span className="font-mono font-bold text-slate-800">@{ev.username}</span>}
+                        {ev.client_ip && <span className="text-[11px] font-mono text-slate-500">{ev.client_ip}</span>}
                       </div>
-                      <div className="text-[10px] font-mono text-slate-500 flex flex-wrap gap-2">
-                        {ev.tenant_id && <span>Tenant: {ev.tenant_id.slice(0, 8)}…</span>}
-                        {ev.client_ip && <span>IP: {ev.client_ip}</span>}
-                        {ev.hardware_id && <span>HW: {ev.hardware_id}</span>}
-                      </div>
+                      {ev.details && Object.keys(ev.details).length > 0 && (
+                        <p className="text-[10px] font-mono text-slate-500 break-all">
+                          {JSON.stringify(ev.details)}
+                        </p>
+                      )}
                     </div>
                     <span className="text-[10px] font-mono text-slate-400 whitespace-nowrap">
                       {new Date(ev.created_at).toLocaleString()}
@@ -901,6 +981,14 @@ export default function AdminDashboard({ currentUser, onLogout, onForwardToUser 
           </div>
         </div>
       )}
+
+      <AccountSecurityModal
+        isOpen={isSecurityModalOpen}
+        onClose={() => setIsSecurityModalOpen(false)}
+        currentUser={currentUser}
+        onUserUpdated={onUserUpdated}
+        onForceLogout={onLogout}
+      />
 
     </div>
   );

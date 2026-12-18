@@ -324,8 +324,15 @@ The ESP32 flash memory is split into two slots (**OTA_0** and **OTA_1**):
 
 | Method | Endpoint | Auth Required | Description |
 |---|---|---|---|
-| `POST` | `/api/v1/auth/register` | Public | Register new user account |
-| `POST` | `/api/v1/auth/login` | Public (Rate-Limited) | Authenticate and obtain JWT token |
+| `POST` | `/api/v1/auth/register` | Public | Register new user account (with mobile OTP verification) |
+| `POST` | `/api/v1/auth/login` | Public (Rate-Limited) | Authenticate and obtain JWT token + HttpOnly refresh session |
+| `GET` | `/api/v1/auth/google/config` | Public | Check if Google OAuth Sign-In is enabled on the backend |
+| `GET` | `/api/v1/auth/google/start` | Public | Start Google OAuth 2.0 PKCE login redirect flow |
+| `GET` | `/api/v1/auth/google/callback` | Public | Handle Google OAuth callback and issue one-time exchange code |
+| `POST` | `/api/v1/auth/google/exchange` | Public (Rate-Limited) | Exchange one-time `google_code` for platform JWT + refresh session |
+| `POST` | `/api/v1/auth/google/token` | Public (Rate-Limited) | Exchange verified Google OIDC `id_token` for platform session |
+| `POST` | `/api/v1/auth/refresh` | Public (Cookie / Token) | Rotate refresh session and issue a fresh JWT access token |
+| `POST` | `/api/v1/auth/logout` | Public (Session) | Revoke current refresh session and clear refresh cookie |
 | `GET` | `/api/v1/system/cache-stats` | Protected | Live Redis cache hit ratio, memory & key statistics |
 | `POST` | `/api/v1/system/cache-flush` | Protected (Admin Only) | Flush distributed Redis cache keys |
 | `GET` | `/api/v1/notifications/fcm/config` | Protected | Firebase Cloud Messaging public configuration |
@@ -428,7 +435,26 @@ npm run dev
 2. **Frontend Backend URL (`VITE_API_URL`):**
    - Set `VITE_API_URL` to your deployed backend URL (without a trailing `/`) in your frontend build environment, and redeploy the frontend whenever `VITE_API_URL` changes.
 3. **Keep `JWT_SECRET`, `DEVICE_TOKEN_ENC_KEY` & `DEVICE_CA_DIR` Stable:**
+   - Generate a strong random `JWT_SECRET` (32+ characters, e.g., `openssl rand -hex 32`) in your Render backend **Environment** settings (never commit real secrets into Git or `.env.example`), and keep it constant across redeploys so user sessions and OAuth state cookies remain valid.
    - Set a dedicated `DEVICE_TOKEN_ENC_KEY` (decoupled from `JWT_SECRET`; legacy `JWT_SECRET`-encrypted tokens remain decryptable via fallback) and persist `DEVICE_CA_DIR` (`ca_data:/app/data/certs` in Docker) so issued device tokens and Device CA certificates survive redeploys.
+4. **Google OAuth 2.0 Sign-In on Render:**
+   - **Google Cloud Console (Credentials & Consent Screen):**
+     - Add `https://<your-frontend>.onrender.com` (no trailing `/`) to **Authorized JavaScript origins**.
+     - Add `https://<your-backend>.onrender.com/api/v1/auth/google/callback` (exact match) to **Authorized redirect URIs**.
+     - Under **OAuth consent screen / Audience**, either add allowed Gmail accounts under **Test users** (if status is *Testing*) or click **Publish App** (*In production*) so any Google user can sign in (`openid email profile` scopes only).
+   - **Render Backend Environment Variables:**
+     - `GOOGLE_CLIENT_ID=<your-google-client-id>.apps.googleusercontent.com`
+     - `GOOGLE_CLIENT_SECRET=<your-google-client-secret>`
+     - `GOOGLE_REDIRECT_URL=https://<your-backend>.onrender.com/api/v1/auth/google/callback`
+     - `FRONTEND_URL=https://<your-frontend>.onrender.com` *(Required so `/api/v1/auth/google/callback` redirects back to your React UI `/?google_code=...` rather than the backend `/` JSON root)*
+     - `PUBLIC_SERVER_URL=https://<your-backend>.onrender.com`
+     - `CORS_ALLOWED_ORIGINS=https://<your-frontend>.onrender.com` *(Exact origin without trailing `/`, or comma-separated origins)*
+     - `COOKIE_SECURE=true` *(Marks `iot_oauth_state` and `iot_refresh_token` cookies `Secure` over HTTPS)*
+     - `JWT_SECRET=<generated-32+-char-random-secret>`
+     - `DATABASE_URL=<render-postgres-internal-url>` *(Persists Google accounts and sessions)*
+   - **Production Guardrails (`APP_ENV=production`):**
+     - When `APP_ENV=production` is set, `ValidateProductionSecurity` and `ValidateProductionHosting` require non-default values for `JWT_SECRET` (≥16 chars), `ADMIN_API_KEY` (≥16 chars), `ADMIN_PASSWORD` (≥8 chars), `MQTT_PASSWORD` (≥12 chars, even if MQTT is unused on Render), `CORS_ALLOWED_ORIGINS` (non-wildcard), and `REDIS_PASSWORD` (≥12 chars, because `REDIS_HOST` defaults to `localhost` when unset). Note also that SMS OTP flows (password registration/reset) require Twilio or `SMS_WEBHOOK_URL` when `APP_ENV=production`, whereas Google Sign-In works directly via verified Google OIDC tokens.
+   - **Verify:** After deploying both services (and rebuilding the frontend whenever `VITE_API_URL` changes), open `https://<your-backend>.onrender.com/api/v1/auth/google/config` and confirm it returns `"enabled": true`.
 
 ---
 
@@ -484,7 +510,11 @@ iot-platform/
 ├── README.md                      # Comprehensive project guide & documentation
 │
 ├── backend/                       # Go REST API & Ingestion Service
-│   ├── handlers/                  # Route handlers, SSE broker, OTA, alerts, export, FCM
+│   ├── handlers/                  # Route handlers, auth, SSE broker, OTA, alerts, export, FCM
+│   │   ├── auth.go                # Hardened JWT + rotating refresh sessions, OTP verification & RBAC
+│   │   ├── auth_test.go           # Auth, session rotation, OTP & security tests
+│   │   ├── google_auth.go         # Google OAuth 2.0 PKCE + OIDC ID token verification handlers
+│   │   ├── google_auth_test.go    # Google OAuth PKCE, JWKS & user linking tests
 │   │   ├── export.go              # CSV & JSON streaming data export
 │   │   ├── ota.go                 # Authenticated firmware binary server & OTA dispatch
 │   │   ├── notifications.go       # Slack, Discord, Webhooks & FCM HTTP v1 push engine
@@ -505,6 +535,8 @@ iot-platform/
 ├── frontend/                      # React 18 + Vite Management Dashboard
 │   ├── src/
 │   │   ├── components/            # UI components
+│   │   │   ├── AccountSecurityModal.jsx # Profile, password, active sessions & auth audit modal
+│   │   │   ├── AuthScreen.jsx         # Sign In, Mobile OTP Registration, Recovery & Google Login
 │   │   │   ├── AddDeviceModal.jsx     # 3-tab modal: Existing, Register New, Claim Token (Token + mTLS CSR)
 │   │   │   ├── ChannelsView.jsx       # Groups & channels with linked device badges & unlinking
 │   │   │   ├── DevicesView.jsx        # Device inventory, token reveal/rotate, X.509 certs & quarantine/restore

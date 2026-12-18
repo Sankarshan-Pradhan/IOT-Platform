@@ -6,7 +6,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
@@ -78,6 +80,14 @@ type APIHandler struct {
 	memRuleCache  map[string]cachedRulesEntry
 	memAlarms     map[string]models.Alarm
 	memUsers      map[string]models.User
+	memRegOTPs            map[string]*regOTPEntry
+	memResetOTPs          map[string]*passwordResetOTPEntry
+	memUserIDRecoveryOTPs map[string]*passwordResetOTPEntry
+	memGoogleCodes map[string]*googleExchangeEntry
+	memSessions    map[string]*models.UserSession
+	memRevokedJTIs map[string]time.Time
+	memSSETickets map[string]*sseTicketEntry
+	memAuthAudit  []models.AuthAuditEvent
 	memCommands   map[string]models.DeviceCommand
 	mqttPub       MQTTPublisher
 	sseBroker     *SSEBroker
@@ -93,6 +103,12 @@ type APIHandler struct {
 	fcmProjectID          string
 	maxTelemetryRecords   int
 	pruneIntervalSec      int
+	accessTokenTTL        time.Duration
+	googleAuthBaseURL     string
+	googleTokenEndpoint   string
+	googleJWKSURL         string
+	googleJWKSCache       map[string]*rsa.PublicKey
+	googleJWKSCacheExpiry time.Time
 	allowAutoProvision    bool
 	provisioningMode      string
 	deviceCertTTLDays     int
@@ -107,6 +123,8 @@ type APIHandler struct {
 	deviceCAKeyFile       string
 	deviceCRLFile         string
 	loginLimiter          *ipRateLimiter
+	registerLimiter       *ipRateLimiter
+	otpLimiter            *ipRateLimiter
 	claimLimiter          *ipRateLimiter
 }
 
@@ -188,16 +206,29 @@ func NewAPIHandler(db *sql.DB, adminAPIKey string) *APIHandler {
 	}
 
 	adminHash, _ := bcrypt.GenerateFromPassword([]byte(adminPass), bcrypt.DefaultCost)
+	verifiedAt := now
 	adminUserObj := models.User{
-		ID:           "usr-admin-system-001",
-		Username:     adminUser,
-		Name:         "System Administrator",
-		Email:        "admin@iot-platform.local",
-		Mobile:       "+1-555-0100",
-		PasswordHash: string(adminHash),
-		Role:         "admin",
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:               "usr-admin-system-001",
+		Username:         adminUser,
+		Name:             "System Administrator",
+		Email:            "admin@iot-platform.local",
+		Mobile:           "+15550100",
+		MobileVerified:   true,
+		MobileVerifiedAt: &verifiedAt,
+		AuthProvider:     "local",
+		PasswordHash:     string(adminHash),
+		Role:             "admin",
+		Status:           "active",
+		TokenVersion:     1,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+
+	accessTTL := 15 * time.Minute
+	if envAccessMin := strings.TrimSpace(os.Getenv("ACCESS_TOKEN_TTL_MIN")); envAccessMin != "" {
+		if parsed, err := strconv.Atoi(envAccessMin); err == nil && parsed >= 1 && parsed <= 1440 {
+			accessTTL = time.Duration(parsed) * time.Minute
+		}
 	}
 
 	h := &APIHandler{
@@ -267,7 +298,15 @@ func NewAPIHandler(db *sql.DB, adminAPIKey string) *APIHandler {
 		memUsers: map[string]models.User{
 			"usr-admin-system-001": adminUserObj,
 		},
-		memCommands: make(map[string]models.DeviceCommand),
+		memRegOTPs:            make(map[string]*regOTPEntry),
+		memResetOTPs:          make(map[string]*passwordResetOTPEntry),
+		memUserIDRecoveryOTPs: make(map[string]*passwordResetOTPEntry),
+		memGoogleCodes: make(map[string]*googleExchangeEntry),
+		memSessions:    make(map[string]*models.UserSession),
+		memRevokedJTIs: make(map[string]time.Time),
+		memSSETickets:  make(map[string]*sseTicketEntry),
+		memAuthAudit:   make([]models.AuthAuditEvent, 0),
+		memCommands:    make(map[string]models.DeviceCommand),
 		sseBroker:   NewSSEBroker(),
 		memNotificationChannels: make(map[string]NotificationChannel),
 		memFirmwares:            make(map[string]models.Firmware),
@@ -275,6 +314,11 @@ func NewAPIHandler(db *sql.DB, adminAPIKey string) *APIHandler {
 		fcmServerKey:            os.Getenv("FCM_SERVER_KEY"),
 		maxTelemetryRecords:     10000,
 		pruneIntervalSec:        30,
+		accessTokenTTL:          accessTTL,
+		googleAuthBaseURL:       "https://accounts.google.com/o/oauth2/v2/auth",
+		googleTokenEndpoint:     "https://oauth2.googleapis.com/token",
+		googleJWKSURL:           "https://www.googleapis.com/oauth2/v3/certs",
+		googleJWKSCache:         make(map[string]*rsa.PublicKey),
 		allowAutoProvision:      strings.EqualFold(os.Getenv("ALLOW_AUTO_PROVISION"), "true"),
 		provisioningMode:        normalizeProvisioningMode(os.Getenv("PROVISIONING_SECURITY_MODE")),
 		deviceCertTTLDays:       90,
@@ -287,6 +331,8 @@ func NewAPIHandler(db *sql.DB, adminAPIKey string) *APIHandler {
 		deviceCAKeyFile:         strings.TrimSpace(os.Getenv("DEVICE_CA_KEY_FILE")),
 		deviceCRLFile:           strings.TrimSpace(os.Getenv("DEVICE_CRL_FILE")),
 		loginLimiter:            newIPRateLimiter(20, 1*time.Minute),
+		registerLimiter:         newIPRateLimiter(10, 1*time.Minute),
+		otpLimiter:              newIPRateLimiter(15, 1*time.Minute),
 		claimLimiter:            newIPRateLimiter(30, 1*time.Minute),
 	}
 
@@ -427,13 +473,113 @@ func (h *APIHandler) ensureSchemaMigrations() {
 			name VARCHAR(128) NOT NULL,
 			email VARCHAR(128) UNIQUE NOT NULL,
 			mobile VARCHAR(32) NOT NULL,
+			mobile_verified BOOLEAN NOT NULL DEFAULT FALSE,
+			mobile_verified_at TIMESTAMPTZ,
+			auth_provider VARCHAR(32) NOT NULL DEFAULT 'local',
+			provider_subject VARCHAR(255),
 			password_hash VARCHAR(255) NOT NULL,
 			role VARCHAR(32) NOT NULL DEFAULT 'user',
+			status VARCHAR(32) NOT NULL DEFAULT 'active',
+			token_version INTEGER NOT NULL DEFAULT 1,
+			failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+			locked_until TIMESTAMPTZ,
+			last_login_at TIMESTAMPTZ,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 		);
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS mobile_verified BOOLEAN NOT NULL DEFAULT FALSE;
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS mobile_verified_at TIMESTAMPTZ;
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(32) NOT NULL DEFAULT 'local';
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS provider_subject VARCHAR(255);
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'active';
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS failed_login_attempts INTEGER NOT NULL DEFAULT 0;
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ;
 		CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
-		CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);`,
+		CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+		CREATE INDEX IF NOT EXISTS idx_users_mobile ON users(mobile);`,
+
+		`CREATE TABLE IF NOT EXISTS registration_otps (
+			challenge_id VARCHAR(64) PRIMARY KEY,
+			mobile VARCHAR(32) NOT NULL,
+			username VARCHAR(64) NOT NULL,
+			email VARCHAR(128) NOT NULL,
+			name VARCHAR(128) NOT NULL,
+			password_hash VARCHAR(255) NOT NULL,
+			otp_hash VARCHAR(128) NOT NULL,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			max_attempts INTEGER NOT NULL DEFAULT 5,
+			resend_count INTEGER NOT NULL DEFAULT 0,
+			resend_available_at TIMESTAMPTZ NOT NULL,
+			expires_at TIMESTAMPTZ NOT NULL,
+			verified_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_registration_otps_mobile ON registration_otps(mobile);
+		CREATE INDEX IF NOT EXISTS idx_registration_otps_expires_at ON registration_otps(expires_at);`,
+
+		`CREATE TABLE IF NOT EXISTS password_reset_otps (
+			challenge_id VARCHAR(64) PRIMARY KEY,
+			user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			mobile VARCHAR(32) NOT NULL,
+			otp_hash VARCHAR(128) NOT NULL,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			max_attempts INTEGER NOT NULL DEFAULT 5,
+			resend_count INTEGER NOT NULL DEFAULT 0,
+			resend_available_at TIMESTAMPTZ NOT NULL,
+			expires_at TIMESTAMPTZ NOT NULL,
+			used_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_password_reset_otps_user ON password_reset_otps(user_id);
+		CREATE INDEX IF NOT EXISTS idx_password_reset_otps_expires_at ON password_reset_otps(expires_at);`,
+
+		`CREATE TABLE IF NOT EXISTS user_id_recovery_otps (
+			challenge_id VARCHAR(64) PRIMARY KEY,
+			user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			mobile VARCHAR(32) NOT NULL,
+			otp_hash VARCHAR(128) NOT NULL,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			max_attempts INTEGER NOT NULL DEFAULT 5,
+			resend_count INTEGER NOT NULL DEFAULT 0,
+			resend_available_at TIMESTAMPTZ NOT NULL,
+			expires_at TIMESTAMPTZ NOT NULL,
+			used_at TIMESTAMPTZ,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_user_id_recovery_otps_user ON user_id_recovery_otps(user_id);
+		CREATE INDEX IF NOT EXISTS idx_user_id_recovery_otps_expires_at ON user_id_recovery_otps(expires_at);`,
+
+		`CREATE TABLE IF NOT EXISTS user_sessions (
+			id VARCHAR(64) PRIMARY KEY,
+			family_id VARCHAR(64) NOT NULL,
+			user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			refresh_token_hash VARCHAR(128) NOT NULL UNIQUE,
+			user_agent TEXT,
+			client_ip VARCHAR(64),
+			remember_me BOOLEAN NOT NULL DEFAULT FALSE,
+			expires_at TIMESTAMPTZ NOT NULL,
+			revoked_at TIMESTAMPTZ,
+			revoked_reason VARCHAR(128),
+			last_used_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+		CREATE INDEX IF NOT EXISTS idx_user_sessions_family ON user_sessions(family_id);`,
+
+		`CREATE TABLE IF NOT EXISTS auth_audit_logs (
+			id VARCHAR(64) PRIMARY KEY,
+			user_id VARCHAR(64),
+			username VARCHAR(64),
+			event_type VARCHAR(64) NOT NULL,
+			client_ip VARCHAR(64),
+			user_agent TEXT,
+			details JSONB NOT NULL DEFAULT '{}'::jsonb,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);
+		CREATE INDEX IF NOT EXISTS idx_auth_audit_created ON auth_audit_logs(created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_auth_audit_user ON auth_audit_logs(user_id);`,
 
 		`CREATE TABLE IF NOT EXISTS tenants (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -692,9 +838,14 @@ func (h *APIHandler) ensureSchemaMigrations() {
 
 	adminHash, _ := bcrypt.GenerateFromPassword([]byte(h.AdminPassword), bcrypt.DefaultCost)
 	if _, err := h.DB.Exec(`
-		INSERT INTO users (id, username, name, email, mobile, password_hash, role)
-		VALUES ('usr-admin-system-001', $1, 'System Administrator', 'admin@iot-platform.local', '+1-555-0100', $2, 'admin')
-		ON CONFLICT (username) DO UPDATE SET password_hash = EXCLUDED.password_hash, role = 'admin';
+		INSERT INTO users (id, username, name, email, mobile, mobile_verified, mobile_verified_at, auth_provider, password_hash, role, status, token_version)
+		VALUES ('usr-admin-system-001', $1, 'System Administrator', 'admin@iot-platform.local', '+15550100', TRUE, NOW(), 'local', $2, 'admin', 'active', 1)
+		ON CONFLICT (username) DO UPDATE SET
+			password_hash = EXCLUDED.password_hash,
+			role = 'admin',
+			mobile_verified = TRUE,
+			mobile_verified_at = COALESCE(users.mobile_verified_at, NOW()),
+			status = 'active';
 	`, h.AdminUsername, string(adminHash)); err != nil {
 		log.Printf("[DB] Seed admin user notice: %v", err)
 	}
@@ -755,22 +906,37 @@ func writeError(w http.ResponseWriter, status int, message string) {
 
 // GenerateJWT creates a standard HMAC-SHA256 (HS256) JWT signed with JWTSecret.
 func (h *APIHandler) GenerateJWT(user models.User, tenantID string, duration time.Duration) (string, time.Time, error) {
+	return h.GenerateJWTWithSession(user, tenantID, "", duration)
+}
+
+// GenerateJWTWithSession creates a standard HS256 JWT bound to an optional session ID and token version.
+func (h *APIHandler) GenerateJWTWithSession(user models.User, tenantID, sessionID string, duration time.Duration) (string, time.Time, error) {
 	now := time.Now().UTC()
 	exp := now.Add(duration)
 
 	headerJSON := `{"alg":"HS256","typ":"JWT"}`
 	headerB64 := base64.RawURLEncoding.EncodeToString([]byte(headerJSON))
 
+	jtiBytes := make([]byte, 12)
+	_, _ = rand.Read(jtiBytes)
+	jti := "jti_" + hex.EncodeToString(jtiBytes)
+
 	claims := models.JWTClaims{
-		Sub:      user.ID,
-		UserID:   user.ID,
-		Username: user.Username,
-		Name:     user.Name,
-		Email:    user.Email,
-		Role:     user.Role,
-		TenantID: tenantID,
-		Exp:      exp.Unix(),
-		Iat:      now.Unix(),
+		JTI:          jti,
+		SID:          sessionID,
+		Sub:          user.ID,
+		UserID:       user.ID,
+		Username:     user.Username,
+		Name:         user.Name,
+		Email:        user.Email,
+		Role:         user.Role,
+		TokenVersion: user.TokenVersion,
+		TenantID:     tenantID,
+		Iss:          "iot-platform",
+		Aud:          "iot-platform-api",
+		Nbf:          now.Unix(),
+		Exp:          exp.Unix(),
+		Iat:          now.Unix(),
 	}
 	claimsBytes, err := json.Marshal(claims)
 	if err != nil {
@@ -786,11 +952,23 @@ func (h *APIHandler) GenerateJWT(user models.User, tenantID string, duration tim
 	return signingInput + "." + sigB64, exp, nil
 }
 
-// ValidateJWT verifies signature and expiration of a standard HS256 JWT.
+// ValidateJWT verifies algorithm, signature, validity window, and revocation status of an HS256 JWT.
 func (h *APIHandler) ValidateJWT(tokenStr string) (*models.JWTClaims, error) {
 	parts := strings.Split(tokenStr, ".")
 	if len(parts) != 3 {
 		return nil, fmt.Errorf("invalid token format")
+	}
+
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, fmt.Errorf("invalid header encoding")
+	}
+	var header struct {
+		Alg string `json:"alg"`
+		Typ string `json:"typ"`
+	}
+	if err := json.Unmarshal(headerBytes, &header); err != nil || header.Alg != "HS256" {
+		return nil, fmt.Errorf("unsupported jwt algorithm")
 	}
 
 	signingInput := parts[0] + "." + parts[1]
@@ -817,16 +995,43 @@ func (h *APIHandler) ValidateJWT(tokenStr string) (*models.JWTClaims, error) {
 		return nil, fmt.Errorf("invalid claims json")
 	}
 
-	if time.Now().UTC().Unix() > claims.Exp {
+	nowUnix := time.Now().UTC().Unix()
+	if nowUnix > claims.Exp {
 		return nil, fmt.Errorf("token expired")
+	}
+	if claims.Nbf > 0 && nowUnix < claims.Nbf-30 {
+		return nil, fmt.Errorf("token not active yet")
+	}
+	if claims.Iss != "" && claims.Iss != "iot-platform" {
+		return nil, fmt.Errorf("invalid token issuer")
+	}
+	if claims.JTI != "" && h.isJTIRevoked(claims.JTI) {
+		return nil, fmt.Errorf("token revoked")
 	}
 
 	return &claims, nil
 }
 
+func constantTimeStringEqual(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
 // getCaller extracts authenticated user claims from the incoming request.
 // User JWT credentials take strict precedence over any static API key.
 func (h *APIHandler) getCaller(r *http.Request) *models.JWTClaims {
+	validateActiveClaims := func(claims *models.JWTClaims) *models.JWTClaims {
+		if claims == nil {
+			return nil
+		}
+		if !h.isCallerSessionActive(claims) {
+			return nil
+		}
+		return claims
+	}
+
 	// 1. Check Authorization header first (Bearer <token>)
 	authHeader := r.Header.Get("Authorization")
 	if authHeader != "" {
@@ -835,10 +1040,10 @@ func (h *APIHandler) getCaller(r *http.Request) *models.JWTClaims {
 			rawToken = strings.TrimSpace(strings.TrimPrefix(rawToken, "Bearer "))
 		}
 		if claims, err := h.ValidateJWT(rawToken); err == nil && claims != nil {
-			return claims
+			return validateActiveClaims(claims)
 		}
 		// Allow Admin API Key via Bearer header as well
-		if h.AdminAPIKey != "" && rawToken == h.AdminAPIKey {
+		if constantTimeStringEqual(rawToken, h.AdminAPIKey) {
 			return &models.JWTClaims{
 				Sub:      "usr-admin-system-001",
 				UserID:   "usr-admin-system-001",
@@ -853,9 +1058,9 @@ func (h *APIHandler) getCaller(r *http.Request) *models.JWTClaims {
 	apiKey := strings.TrimSpace(r.Header.Get("X-API-Key"))
 	if apiKey != "" {
 		if claims, err := h.ValidateJWT(apiKey); err == nil && claims != nil {
-			return claims
+			return validateActiveClaims(claims)
 		}
-		if h.AdminAPIKey != "" && apiKey == h.AdminAPIKey {
+		if constantTimeStringEqual(apiKey, h.AdminAPIKey) {
 			return &models.JWTClaims{
 				Sub:      "usr-admin-system-001",
 				UserID:   "usr-admin-system-001",
@@ -866,15 +1071,21 @@ func (h *APIHandler) getCaller(r *http.Request) *models.JWTClaims {
 		}
 	}
 
-	// 3. Check query parameters (?token=... or ?api_key=... for SSE EventSource)
+	// 3. Check short-lived single-use SSE ticket (?ticket=...) or legacy ?token=... / ?api_key=...
+	qTicket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+	if qTicket != "" {
+		if claims := h.consumeSSETicket(qTicket); claims != nil {
+			return validateActiveClaims(claims)
+		}
+	}
 	qToken := strings.TrimSpace(r.URL.Query().Get("token"))
 	if qToken != "" {
 		if claims, err := h.ValidateJWT(qToken); err == nil && claims != nil {
-			return claims
+			return validateActiveClaims(claims)
 		}
 	}
 	qKey := strings.TrimSpace(r.URL.Query().Get("api_key"))
-	if qKey != "" && h.AdminAPIKey != "" && qKey == h.AdminAPIKey {
+	if constantTimeStringEqual(qKey, h.AdminAPIKey) {
 		return &models.JWTClaims{
 			Sub:      "usr-admin-system-001",
 			UserID:   "usr-admin-system-001",
@@ -4876,252 +5087,8 @@ func (h *APIHandler) evaluateRules(tenantID, deviceID string, payloadData []byte
 }
 
 // ----------------------------------------------------------------------------
-// Authentication Handlers (JWT & User Profiles)
+// Authentication & User Profile Handlers (implemented in auth.go for core flows)
 // ----------------------------------------------------------------------------
-
-// Register handles POST /api/v1/auth/register
-func (h *APIHandler) Register(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
-		return
-	}
-
-	var req models.RegisterRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "Invalid request payload")
-		return
-	}
-
-	name := strings.TrimSpace(req.Name)
-	mobile := strings.TrimSpace(req.Mobile)
-	email := strings.ToLower(strings.TrimSpace(req.Email))
-	username := strings.ToLower(strings.TrimSpace(req.Username))
-	password := req.Password
-
-	if name == "" {
-		writeError(w, http.StatusBadRequest, "Full name is required")
-		return
-	}
-	if mobile == "" || len(mobile) < 7 {
-		writeError(w, http.StatusBadRequest, "Valid mobile number is required")
-		return
-	}
-	if email == "" || !strings.Contains(email, "@") {
-		writeError(w, http.StatusBadRequest, "Valid email address is required")
-		return
-	}
-	if username == "" || len(username) < 3 {
-		writeError(w, http.StatusBadRequest, "User ID / username must be at least 3 characters")
-		return
-	}
-	if len(password) < 6 {
-		writeError(w, http.StatusBadRequest, "Password must be at least 6 characters")
-		return
-	}
-
-	// Check duplicates in database
-	if h.isDBReady() {
-		var exists int
-		_ = h.DB.QueryRow("SELECT COUNT(*) FROM users WHERE LOWER(username) = $1 OR LOWER(email) = $2", username, email).Scan(&exists)
-		if exists > 0 {
-			writeError(w, http.StatusConflict, "Username or Email is already registered")
-			return
-		}
-	}
-
-	// Check duplicates in memory
-	h.mu.RLock()
-	for _, u := range h.memUsers {
-		if strings.ToLower(u.Username) == username || strings.ToLower(u.Email) == email {
-			h.mu.RUnlock()
-			writeError(w, http.StatusConflict, "Username or Email is already registered")
-			return
-		}
-	}
-	h.mu.RUnlock()
-
-	hashBytes, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to hash password")
-		return
-	}
-
-	now := time.Now().UTC()
-	b := make([]byte, 8)
-	_, _ = rand.Read(b)
-	userID := fmt.Sprintf("usr-%x", b)
-
-	user := models.User{
-		ID:           userID,
-		Username:     username,
-		Name:         name,
-		Email:        email,
-		Mobile:       mobile,
-		PasswordHash: string(hashBytes),
-		Role:         "user",
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}
-
-	h.mu.Lock()
-	h.memUsers[userID] = user
-	h.mu.Unlock()
-
-	if h.isDBReady() {
-		_, err := h.DB.Exec(`
-			INSERT INTO users (id, username, name, email, mobile, password_hash, role, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9);
-		`, user.ID, user.Username, user.Name, user.Email, user.Mobile, user.PasswordHash, user.Role, now, now)
-		if err != nil {
-			log.Printf("[DB] Error inserting user: %v", err)
-			h.mu.Lock()
-			delete(h.memUsers, userID)
-			h.mu.Unlock()
-			writeError(w, http.StatusInternalServerError, "Failed to register user in database")
-			return
-		}
-	}
-
-	token, exp, err := h.GenerateJWT(user, "", 24*time.Hour)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to generate authentication token")
-		return
-	}
-
-	writeJSON(w, http.StatusCreated, models.LoginResponse{
-		Status:    "success",
-		Token:     token,
-		ExpiresAt: exp,
-		User:      user,
-	})
-}
-
-// Login handles POST /api/v1/auth/login
-// Users can log in with User ID (username) OR Email, and password.
-func (h *APIHandler) Login(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
-		return
-	}
-
-	// Enforce IP-based rate limiting on authentication attempts (via Redis distributed engine or in-memory fallback)
-	clientIP := h.resolveClientIP(r)
-	if h.redisCache != nil {
-		allowed, remaining, _ := h.redisCache.CheckRateLimit("login:"+clientIP, 20, 1*time.Minute)
-		w.Header().Set("X-RateLimit-Limit", "20")
-		w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
-		if !allowed {
-			writeError(w, http.StatusTooManyRequests, "Too many login attempts. Please wait 1 minute before trying again.")
-			return
-		}
-	} else if h.loginLimiter != nil {
-		if !h.loginLimiter.allow(clientIP) {
-			writeError(w, http.StatusTooManyRequests, "Too many login attempts. Please wait 1 minute before trying again.")
-			return
-		}
-	}
-
-	var req models.LoginRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-
-	loginID := strings.TrimSpace(req.Username)
-	password := req.Password
-
-	if loginID == "" || password == "" {
-		writeError(w, http.StatusBadRequest, "User ID and password are required")
-		return
-	}
-
-	var user *models.User
-
-	// 1. Direct check for configured Admin
-	if (strings.EqualFold(loginID, h.AdminUsername) || strings.EqualFold(loginID, "admin@iot-platform.local")) && password == h.AdminPassword {
-		user = &models.User{
-			ID:        "usr-admin-system-001",
-			Username:  h.AdminUsername,
-			Name:      "System Administrator",
-			Email:     "admin@iot-platform.local",
-			Mobile:    "+1-555-0100",
-			Role:      "admin",
-			CreatedAt: time.Now().UTC(),
-			UpdatedAt: time.Now().UTC(),
-		}
-	}
-
-	// 2. Database lookup
-	if user == nil && h.isDBReady() {
-		var u models.User
-		query := `
-			SELECT id, username, name, email, mobile, password_hash, role, created_at, updated_at
-			FROM users
-			WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($1)
-			LIMIT 1;
-		`
-		err := h.DB.QueryRow(query, loginID).Scan(
-			&u.ID, &u.Username, &u.Name, &u.Email, &u.Mobile, &u.PasswordHash, &u.Role, &u.CreatedAt, &u.UpdatedAt,
-		)
-		if err == nil {
-			if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) == nil || (u.Username == h.AdminUsername && password == h.AdminPassword) {
-				user = &u
-			}
-		}
-	}
-
-	// 3. In-memory lookup
-	if user == nil {
-		h.mu.RLock()
-		for _, u := range h.memUsers {
-			if strings.EqualFold(u.Username, loginID) || strings.EqualFold(u.Email, loginID) {
-				if bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) == nil || (u.Username == h.AdminUsername && password == h.AdminPassword) {
-					userCopy := u
-					user = &userCopy
-				}
-				break
-			}
-		}
-		h.mu.RUnlock()
-	}
-
-	if user == nil {
-		writeError(w, http.StatusUnauthorized, "Invalid user ID or password")
-		return
-	}
-
-	// Determine primary tenant for JWT
-	tenantID := "a0000000-0000-0000-0000-000000000001"
-	if h.isDBReady() {
-		var tid string
-		err := h.DB.QueryRow("SELECT id FROM tenants WHERE owner_id = $1 ORDER BY created_at ASC LIMIT 1;", user.ID).Scan(&tid)
-		if err == nil && tid != "" {
-			tenantID = tid
-		}
-	} else {
-		h.mu.RLock()
-		for _, t := range h.memTenants {
-			if t.OwnerID == user.ID {
-				tenantID = t.ID
-				break
-			}
-		}
-		h.mu.RUnlock()
-	}
-
-	token, expiresAt, err := h.GenerateJWT(*user, tenantID, 24*time.Hour)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to generate JWT token")
-		return
-	}
-
-	writeJSON(w, http.StatusOK, models.LoginResponse{
-		Status:    "success",
-		Token:     token,
-		ExpiresAt: expiresAt,
-		User:      *user,
-	})
-}
 
 // GetMe handles GET /api/v1/auth/me
 func (h *APIHandler) GetMe(w http.ResponseWriter, r *http.Request) {
@@ -5131,43 +5098,18 @@ func (h *APIHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var user *models.User
-	if h.isDBReady() {
-		var u models.User
-		err := h.DB.QueryRow(`
-			SELECT id, username, name, email, mobile, role, created_at, updated_at
-			FROM users
-			WHERE id = $1 OR LOWER(username) = LOWER($2)
-			LIMIT 1;
-		`, caller.UserID, caller.Username).Scan(
-			&u.ID, &u.Username, &u.Name, &u.Email, &u.Mobile, &u.Role, &u.CreatedAt, &u.UpdatedAt,
-		)
-		if err == nil {
-			user = &u
-		}
-	}
-
-	if user == nil {
-		h.mu.RLock()
-		for _, u := range h.memUsers {
-			if u.ID == caller.UserID || strings.EqualFold(u.Username, caller.Username) {
-				userCopy := u
-				user = &userCopy
-				break
-			}
-		}
-		h.mu.RUnlock()
-	}
-
+	user := h.findUserByIDOrUsername(caller.UserID, caller.Username)
 	if user == nil {
 		user = &models.User{
-			ID:        caller.UserID,
-			Username:  caller.Username,
-			Name:      caller.Name,
-			Email:     caller.Email,
-			Role:      caller.Role,
-			CreatedAt: time.Now().UTC(),
-			UpdatedAt: time.Now().UTC(),
+			ID:           caller.UserID,
+			Username:     caller.Username,
+			Name:         caller.Name,
+			Email:        caller.Email,
+			Role:         caller.Role,
+			Status:       "active",
+			AuthProvider: "local",
+			CreatedAt:    time.Now().UTC(),
+			UpdatedAt:    time.Now().UTC(),
 		}
 	}
 
@@ -5189,11 +5131,15 @@ func (h *APIHandler) GetUsers(w http.ResponseWriter, r *http.Request) {
 
 	if h.isDBReady() {
 		query := `
-			SELECT u.id, u.username, u.name, u.email, u.mobile, u.role, u.created_at, u.updated_at,
-			       COUNT(t.id) AS workspaces_count
+			SELECT u.id, u.username, u.name, u.email, u.mobile,
+			       COALESCE(u.mobile_verified, FALSE), u.mobile_verified_at,
+			       COALESCE(u.auth_provider, 'local'), COALESCE(u.role, 'user'),
+			       COALESCE(u.status, 'active'), u.locked_until, u.last_login_at,
+			       u.created_at, u.updated_at, COUNT(t.id) AS workspaces_count
 			FROM users u
 			LEFT JOIN tenants t ON t.owner_id = u.id
-			GROUP BY u.id, u.username, u.name, u.email, u.mobile, u.role, u.created_at, u.updated_at
+			GROUP BY u.id, u.username, u.name, u.email, u.mobile, u.mobile_verified, u.mobile_verified_at,
+			         u.auth_provider, u.role, u.status, u.locked_until, u.last_login_at, u.created_at, u.updated_at
 			ORDER BY u.created_at ASC;
 		`
 		rows, err := h.DB.Query(query)
@@ -5201,7 +5147,25 @@ func (h *APIHandler) GetUsers(w http.ResponseWriter, r *http.Request) {
 			defer rows.Close()
 			for rows.Next() {
 				var u models.User
-				if err := rows.Scan(&u.ID, &u.Username, &u.Name, &u.Email, &u.Mobile, &u.Role, &u.CreatedAt, &u.UpdatedAt, &u.WorkspacesCount); err == nil {
+				var mvAt, lockedUntil, lastLogin sql.NullTime
+				if err := rows.Scan(
+					&u.ID, &u.Username, &u.Name, &u.Email, &u.Mobile,
+					&u.MobileVerified, &mvAt, &u.AuthProvider, &u.Role,
+					&u.Status, &lockedUntil, &lastLogin,
+					&u.CreatedAt, &u.UpdatedAt, &u.WorkspacesCount,
+				); err == nil {
+					if mvAt.Valid {
+						t := mvAt.Time
+						u.MobileVerifiedAt = &t
+					}
+					if lockedUntil.Valid {
+						t := lockedUntil.Time
+						u.LockedUntil = &t
+					}
+					if lastLogin.Valid {
+						t := lastLogin.Time
+						u.LastLoginAt = &t
+					}
 					usersList = append(usersList, u)
 				}
 			}
@@ -5223,6 +5187,8 @@ func (h *APIHandler) GetUsers(w http.ResponseWriter, r *http.Request) {
 			for rows2.Next() {
 				var u models.User
 				if err := rows2.Scan(&u.ID, &u.Username, &u.Name, &u.Email, &u.Mobile, &u.Role, &u.CreatedAt, &u.UpdatedAt); err == nil {
+					u.Status = "active"
+					u.AuthProvider = "local"
 					usersList = append(usersList, u)
 				}
 			}
@@ -5245,6 +5211,12 @@ func (h *APIHandler) GetUsers(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		u.WorkspacesCount = count
+		if u.Status == "" {
+			u.Status = "active"
+		}
+		if u.AuthProvider == "" {
+			u.AuthProvider = "local"
+		}
 		usersList = append(usersList, u)
 	}
 	sort.Slice(usersList, func(i, j int) bool {
@@ -5351,6 +5323,12 @@ func (h *APIHandler) DeleteUser(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = h.DB.Exec("DELETE FROM users WHERE id = $1 OR username = $1", userID)
 	}
+
+	h.revokeAllSessionsForUser(userID, "user_deleted")
+	h.recordAuthAuditEvent(caller.UserID, caller.Username, "user_deleted", r, map[string]interface{}{
+		"deleted_user_id":  userID,
+		"deleted_username": deletedUsername,
+	})
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":  "success",

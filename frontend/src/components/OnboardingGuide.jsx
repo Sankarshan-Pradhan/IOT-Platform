@@ -149,7 +149,7 @@ export function EmptyDashboardState({ onAddDevice, onClaimDevice, isAdmin = fals
               className="px-5 py-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold text-xs inline-flex items-center gap-2 transition shadow-xs cursor-pointer"
             >
               <KeyRound className="w-4 h-4 text-amber-600" />
-              <span>Zero-Touch / mTLS Claim</span>
+              <span>Claim Token</span>
             </button>
           )}
         </div>

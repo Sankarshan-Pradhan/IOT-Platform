@@ -106,7 +106,9 @@ func (h *APIHandler) StreamTelemetry(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if w.Header().Get("Access-Control-Allow-Origin") == "" {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+	}
 
 	requestedTenant := strings.TrimSpace(r.URL.Query().Get("tenant_id"))
 	if requestedTenant == "" {

@@ -9,7 +9,8 @@ import {
   Thermometer, 
   Shield,
   ShieldAlert,
-  HardDrive
+  HardDrive,
+  ShieldCheck
 } from 'lucide-react';
 
 export default function Header({
@@ -27,6 +28,7 @@ export default function Header({
   onOpenGuardrailsModal,
   currentUser,
   onLogout,
+  onOpenSecurityModal = null,
   isSSEConnected = false,
   telemetryStats = null,
   onPruneTelemetry = null,
@@ -147,9 +149,21 @@ export default function Header({
                 <span className="text-slate-400 font-mono text-[10px]">(@{currentUser.username})</span>
               </div>
 
+              {onOpenSecurityModal && (
+                <button
+                  type="button"
+                  onClick={onOpenSecurityModal}
+                  className="px-2 py-0.5 rounded-lg bg-white hover:bg-emerald-50 text-emerald-700 text-[11px] font-bold transition-colors border border-emerald-200 inline-flex items-center gap-1 cursor-pointer"
+                  title="Profile, Change Password & Active Sessions"
+                >
+                  <ShieldCheck className="w-3 h-3" />
+                  <span className="hidden sm:inline">Security</span>
+                </button>
+              )}
+
               <button
                 onClick={onLogout}
-                className="ml-1 px-2 py-0.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold transition-colors border border-rose-200"
+                className="ml-0.5 px-2 py-0.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold transition-colors border border-rose-200 cursor-pointer"
                 title="Sign Out of Session"
               >
                 Sign Out

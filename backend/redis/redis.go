@@ -24,6 +24,7 @@ type CacheService struct {
 	mu         sync.RWMutex
 	memCache   sync.Map // In-memory fallback if Redis is temporarily unreachable
 	rateLimits sync.Map // In-memory rate limiting fallback
+	secStore   sync.Map // Security-scoped ephemeral keys (revoked JTIs, SSE tickets, lockouts)
 }
 
 // NewCacheService initializes a new Redis cache service
@@ -301,4 +302,84 @@ func (cs *CacheService) FlushAll() error {
 	}
 
 	return nil
+}
+
+type secEntry struct {
+	value     string
+	expiresAt time.Time
+}
+
+// SetSecurityKey stores an ephemeral security value (e.g., JWT JTI blocklist, SSE ticket) with TTL.
+// Uses an isolated iotsec:* Redis namespace so telemetry FlushAll does not wipe security state.
+func (cs *CacheService) SetSecurityKey(key, value string, ttl time.Duration) error {
+	if ttl <= 0 {
+		ttl = 5 * time.Minute
+	}
+	fullKey := "iotsec:" + key
+	cs.secStore.Store(fullKey, secEntry{
+		value:     value,
+		expiresAt: time.Now().UTC().Add(ttl),
+	})
+
+	if cs.IsConnected() && cs.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		defer cancel()
+		return cs.client.Set(ctx, fullKey, value, ttl).Err()
+	}
+	return nil
+}
+
+// GetSecurityKey retrieves a security value if present and unexpired.
+func (cs *CacheService) GetSecurityKey(key string) (string, bool) {
+	fullKey := "iotsec:" + key
+	if cs.IsConnected() && cs.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		defer cancel()
+		val, err := cs.client.Get(ctx, fullKey).Result()
+		if err == nil {
+			return val, true
+		}
+	}
+
+	if raw, ok := cs.secStore.Load(fullKey); ok {
+		entry := raw.(secEntry)
+		if time.Now().UTC().Before(entry.expiresAt) {
+			return entry.value, true
+		}
+		cs.secStore.Delete(fullKey)
+	}
+	return "", false
+}
+
+// ConsumeSecurityKey retrieves and atomically deletes a single-use security key (e.g. SSE ticket).
+func (cs *CacheService) ConsumeSecurityKey(key string) (string, bool) {
+	fullKey := "iotsec:" + key
+	if cs.IsConnected() && cs.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		defer cancel()
+		val, err := cs.client.GetDel(ctx, fullKey).Result()
+		if err == nil {
+			cs.secStore.Delete(fullKey)
+			return val, true
+		}
+	}
+
+	if raw, loaded := cs.secStore.LoadAndDelete(fullKey); loaded {
+		entry := raw.(secEntry)
+		if time.Now().UTC().Before(entry.expiresAt) {
+			return entry.value, true
+		}
+	}
+	return "", false
+}
+
+// DeleteSecurityKey deletes a security key from Redis and memory.
+func (cs *CacheService) DeleteSecurityKey(key string) {
+	fullKey := "iotsec:" + key
+	cs.secStore.Delete(fullKey)
+	if cs.IsConnected() && cs.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
+		defer cancel()
+		_ = cs.client.Del(ctx, fullKey).Err()
+	}
 }

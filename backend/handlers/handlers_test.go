@@ -519,7 +519,7 @@ func TestGuardrailRuleEvaluation(t *testing.T) {
 func TestUserRegistrationAndUserScopedWorkspaces(t *testing.T) {
 	api := NewAPIHandler(nil, "test_admin_key")
 
-	// 1. Register a new user
+	// 1. Initiate registration (sends mobile OTP, does not activate account until verified)
 	regPayload, _ := json.Marshal(models.RegisterRequest{
 		Name:     "Alexander Wright",
 		Mobile:   "+1-555-0199",
@@ -531,16 +531,48 @@ func TestUserRegistrationAndUserScopedWorkspaces(t *testing.T) {
 	regRec := httptest.NewRecorder()
 	api.Register(regRec, regReq)
 
-	if regRec.Code != http.StatusCreated {
-		t.Fatalf("expected 201 Created on registration, got %d: %s", regRec.Code, regRec.Body.String())
+	if regRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted on registration OTP challenge, got %d: %s", regRec.Code, regRec.Body.String())
+	}
+
+	var otpChallenge models.RegisterOTPChallengeResponse
+	if err := json.Unmarshal(regRec.Body.Bytes(), &otpChallenge); err != nil {
+		t.Fatalf("failed to parse registration OTP challenge: %v", err)
+	}
+	if !otpChallenge.OTPRequired || otpChallenge.ChallengeID == "" || len(otpChallenge.DevOTP) != 6 {
+		t.Fatalf("unexpected OTP challenge response: %+v", otpChallenge)
+	}
+
+	// Unverified user must NOT be able to sign in before verifying mobile OTP
+	preVerifyLoginBody, _ := json.Marshal(models.LoginRequest{
+		Username: "alex_wright",
+		Password: "password123",
+	})
+	preVerifyReq := httptest.NewRequest("POST", "/api/v1/auth/login", bytes.NewBuffer(preVerifyLoginBody))
+	preVerifyRec := httptest.NewRecorder()
+	api.Login(preVerifyRec, preVerifyReq)
+	if preVerifyRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 before OTP verification, got %d", preVerifyRec.Code)
+	}
+
+	// 1b. Verify mobile OTP to finalize registration
+	verifyPayload, _ := json.Marshal(models.VerifyRegisterOTPRequest{
+		ChallengeID: otpChallenge.ChallengeID,
+		OTP:         otpChallenge.DevOTP,
+	})
+	verifyReq := httptest.NewRequest("POST", "/api/v1/auth/register/verify-otp", bytes.NewBuffer(verifyPayload))
+	verifyRec := httptest.NewRecorder()
+	api.VerifyRegisterOTP(verifyRec, verifyReq)
+	if verifyRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created after OTP verification, got %d: %s", verifyRec.Code, verifyRec.Body.String())
 	}
 
 	var regRes models.LoginResponse
-	if err := json.Unmarshal(regRec.Body.Bytes(), &regRes); err != nil {
+	if err := json.Unmarshal(verifyRec.Body.Bytes(), &regRes); err != nil {
 		t.Fatalf("failed to parse registration response: %v", err)
 	}
-	if regRes.User.Username != "alex_wright" || regRes.Token == "" {
-		t.Fatalf("unexpected registered user: %+v", regRes.User)
+	if regRes.User.Username != "alex_wright" || regRes.Token == "" || !regRes.User.MobileVerified {
+		t.Fatalf("unexpected verified registered user: %+v", regRes.User)
 	}
 	userToken := regRes.Token
 
@@ -1106,21 +1138,8 @@ func TestLoginRateLimiting(t *testing.T) {
 func TestSecurityFix_JWTPriorityOverAdminKey(t *testing.T) {
 	api := NewAPIHandler(nil, "master_admin_secret_key")
 
-	// 1. Register and login regular user
-	regPayload, _ := json.Marshal(models.RegisterRequest{
-		Name:     "Regular Bob",
-		Username: "bob",
-		Email:    "bob@example.com",
-		Mobile:   "+1-555-0123",
-		Password: "password123",
-	})
-	regReq := httptest.NewRequest("POST", "/api/v1/auth/register", bytes.NewBuffer(regPayload))
-	regRec := httptest.NewRecorder()
-	api.Register(regRec, regReq)
-
-	var regRes models.LoginResponse
-	_ = json.Unmarshal(regRec.Body.Bytes(), &regRes)
-	userToken := regRes.Token
+	// 1. Register and verify regular user
+	userToken, _ := registerTestOperator(t, api, "bob", "bob@example.com", "password123")
 
 	// 2. Make a request providing BOTH the user's Bearer JWT and the Master Admin API Key
 	req := httptest.NewRequest("GET", "/api/v1/auth/me", nil)
@@ -1181,21 +1200,8 @@ func TestSecurityFix_UnauthenticatedAccessBlocked(t *testing.T) {
 func TestSecurityFix_TenantDeletionGuard(t *testing.T) {
 	api := NewAPIHandler(nil, "master_admin_secret_key")
 
-	// 1. Register regular user Alice
-	regPayload, _ := json.Marshal(models.RegisterRequest{
-		Name:     "Alice Smith",
-		Username: "alice",
-		Email:    "alice@example.com",
-		Mobile:   "+1-555-0144",
-		Password: "password123",
-	})
-	regReq := httptest.NewRequest("POST", "/api/v1/auth/register", bytes.NewBuffer(regPayload))
-	regRec := httptest.NewRecorder()
-	api.Register(regRec, regReq)
-
-	var regRes models.LoginResponse
-	_ = json.Unmarshal(regRec.Body.Bytes(), &regRes)
-	aliceToken := regRes.Token
+	// 1. Register and verify regular user Alice
+	aliceToken, _ := registerTestOperator(t, api, "alice", "alice@example.com", "password123")
 
 	// 2. Alice tries to delete the system Default Organization -> MUST BE 403 FORBIDDEN
 	delDefaultReq := httptest.NewRequest("DELETE", "/api/v1/tenants/default-org", nil)
@@ -1223,23 +1229,12 @@ func TestSecurityFix_TenantDeletionGuard(t *testing.T) {
 	tenantObj := createRes["tenant"].(map[string]interface{})
 	aliceTenantID := tenantObj["id"].(string)
 
-	// 4. Bob registers and tries to delete Alice's workspace -> MUST BE 403 FORBIDDEN
-	bobRegPayload, _ := json.Marshal(models.RegisterRequest{
-		Name:     "Bob Hacker",
-		Username: "bob_hacker",
-		Email:    "bob_hacker@example.com",
-		Mobile:   "+1-555-0199",
-		Password: "password123",
-	})
-	bobRegReq := httptest.NewRequest("POST", "/api/v1/auth/register", bytes.NewBuffer(bobRegPayload))
-	bobRegRec := httptest.NewRecorder()
-	api.Register(bobRegRec, bobRegReq)
-	var bobRegRes models.LoginResponse
-	_ = json.Unmarshal(bobRegRec.Body.Bytes(), &bobRegRes)
+	// 4. Bob registers (with OTP verification) and tries to delete Alice's workspace -> MUST BE 403 FORBIDDEN
+	bobToken, _ := registerTestOperator(t, api, "bob_hacker", "bob_hacker@example.com", "password123")
 
 	delOtherReq := httptest.NewRequest("DELETE", "/api/v1/tenants/"+aliceTenantID, nil)
 	delOtherReq.SetPathValue("id", aliceTenantID)
-	delOtherReq.Header.Set("Authorization", "Bearer "+bobRegRes.Token)
+	delOtherReq.Header.Set("Authorization", "Bearer "+bobToken)
 	delOtherRec := httptest.NewRecorder()
 	api.DeleteTenant(delOtherRec, delOtherReq)
 
@@ -1928,11 +1923,19 @@ func TestClaimDevicePreventsHardwareHijack(t *testing.T) {
 	}
 }
 
+func uniqueTestMobile(seed string) string {
+	var sum uint32
+	for _, r := range seed {
+		sum = sum*31 + uint32(r)
+	}
+	return fmt.Sprintf("+1555%07d", sum%10000000)
+}
+
 func registerTestOperatorJWT(t *testing.T, api *APIHandler, username string) (string, string) {
 	t.Helper()
 	regBody, _ := json.Marshal(models.RegisterRequest{
 		Name:     username + " Operator",
-		Mobile:   "+15550001111",
+		Mobile:   uniqueTestMobile(username),
 		Email:    username + "@example.com",
 		Username: username,
 		Password: "password123",
@@ -1940,11 +1943,24 @@ func registerTestOperatorJWT(t *testing.T, api *APIHandler, username string) (st
 	req := httptest.NewRequest("POST", "/api/v1/auth/register", bytes.NewBuffer(regBody))
 	rec := httptest.NewRecorder()
 	api.Register(rec, req)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("failed registering test user %s: HTTP %d: %s", username, rec.Code, rec.Body.String())
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("failed initiating test user %s OTP: HTTP %d: %s", username, rec.Code, rec.Body.String())
+	}
+	var challenge models.RegisterOTPChallengeResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &challenge)
+
+	verifyBody, _ := json.Marshal(models.VerifyRegisterOTPRequest{
+		ChallengeID: challenge.ChallengeID,
+		OTP:         challenge.DevOTP,
+	})
+	vReq := httptest.NewRequest("POST", "/api/v1/auth/register/verify-otp", bytes.NewBuffer(verifyBody))
+	vRec := httptest.NewRecorder()
+	api.VerifyRegisterOTP(vRec, vReq)
+	if vRec.Code != http.StatusCreated {
+		t.Fatalf("failed verifying OTP for test user %s: HTTP %d: %s", username, vRec.Code, vRec.Body.String())
 	}
 	var res map[string]interface{}
-	_ = json.Unmarshal(rec.Body.Bytes(), &res)
+	_ = json.Unmarshal(vRec.Body.Bytes(), &res)
 	tok, _ := res["token"].(string)
 
 	// Verify brand-new user with 0 workspaces gets 0 rules/alarms (does NOT leak default org)
@@ -2472,7 +2488,7 @@ func registerTestOperator(t *testing.T, api *APIHandler, username, email, passwo
 	t.Helper()
 	body, _ := json.Marshal(map[string]string{
 		"name":     username,
-		"mobile":   "+15550101",
+		"mobile":   uniqueTestMobile(username + ":" + email),
 		"email":    email,
 		"username": username,
 		"password": password,
@@ -2480,11 +2496,26 @@ func registerTestOperator(t *testing.T, api *APIHandler, username, email, passwo
 	req := httptest.NewRequest("POST", "/api/v1/auth/register", bytes.NewBuffer(body))
 	rec := httptest.NewRecorder()
 	api.Register(rec, req)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("failed registering %s: HTTP %d: %s", username, rec.Code, rec.Body.String())
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("failed initiating OTP for %s: HTTP %d: %s", username, rec.Code, rec.Body.String())
+	}
+	var challenge models.RegisterOTPChallengeResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &challenge); err != nil {
+		t.Fatalf("invalid OTP challenge response: %v", err)
+	}
+
+	verifyBody, _ := json.Marshal(models.VerifyRegisterOTPRequest{
+		ChallengeID: challenge.ChallengeID,
+		OTP:         challenge.DevOTP,
+	})
+	vReq := httptest.NewRequest("POST", "/api/v1/auth/register/verify-otp", bytes.NewBuffer(verifyBody))
+	vRec := httptest.NewRecorder()
+	api.VerifyRegisterOTP(vRec, vReq)
+	if vRec.Code != http.StatusCreated {
+		t.Fatalf("failed verifying OTP for %s: HTTP %d: %s", username, vRec.Code, vRec.Body.String())
 	}
 	var res models.LoginResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+	if err := json.Unmarshal(vRec.Body.Bytes(), &res); err != nil {
 		t.Fatalf("invalid register response: %v", err)
 	}
 	return res.Token, res.User
@@ -2493,8 +2524,8 @@ func registerTestOperator(t *testing.T, api *APIHandler, username, email, passwo
 func TestRevealDeviceTokenAndTenantIsolation(t *testing.T) {
 	api := NewAPIHandler(nil, "test_secret_key")
 
-	aliceJWT, _ := registerTestOperator(t, api, "alice_tok", "alice_tok@example.com", "pass123")
-	bobJWT, _ := registerTestOperator(t, api, "bob_tok", "bob_tok@example.com", "pass123")
+	aliceJWT, _ := registerTestOperator(t, api, "alice_tok", "alice_tok@example.com", "Pass1234")
+	bobJWT, _ := registerTestOperator(t, api, "bob_tok", "bob_tok@example.com", "Pass1234")
 	adminJWT, _, err := api.GenerateJWT(models.User{
 		ID:       "usr-admin-system-001",
 		Username: api.AdminUsername,
@@ -2647,8 +2678,8 @@ func TestRevealDeviceTokenAndTenantIsolation(t *testing.T) {
 func TestAdminGetUsersListsAllRegisteredUsers(t *testing.T) {
 	api := NewAPIHandler(nil, "test_secret_key")
 
-	userJWT, _ := registerTestOperator(t, api, "op_one", "op_one@example.com", "pass123")
-	_, _ = registerTestOperator(t, api, "op_two", "op_two@example.com", "pass123")
+	userJWT, _ := registerTestOperator(t, api, "op_one", "op_one@example.com", "Pass1234")
+	_, _ = registerTestOperator(t, api, "op_two", "op_two@example.com", "Pass1234")
 
 	// Regular user cannot list all users
 	userReq := httptest.NewRequest("GET", "/api/v1/users", nil)

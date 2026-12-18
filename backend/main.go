@@ -206,9 +206,16 @@ func corsAndSecurityMiddleware(allowedOrigins string, next http.Handler) http.Ha
 		// CORS headers
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if allowAll {
-			w.Header().Set("Access-Control-Allow-Origin", "*")
+			if origin != "" {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Vary", "Origin")
+			} else {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			}
 		} else if origin != "" && originSet[origin] {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			w.Header().Set("Vary", "Origin")
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
@@ -427,7 +434,7 @@ func main() {
 	mux.HandleFunc("GET /api/v1/devices/{id}/telemetry/history", api.AuthMiddleware(api.GetTelemetryHistory))
 	mux.HandleFunc("GET /api/v1/devices/{id}/telemetry/export", api.AuthMiddleware(api.ExportTelemetry))
 	mux.HandleFunc("GET /api/v1/telemetry/stream", api.StreamTelemetry)
-	mux.HandleFunc("GET /api/v1/telemetry/stats", api.GetTelemetryStats)
+	mux.HandleFunc("GET /api/v1/telemetry/stats", api.AuthMiddleware(api.GetTelemetryStats))
 	mux.HandleFunc("POST /api/v1/telemetry/prune", api.AuthMiddleware(api.PruneTelemetryHTTP))
 
 	// Telemetry Ingestion (HTTP)
@@ -467,11 +474,35 @@ func main() {
 	mux.HandleFunc("DELETE /api/v1/ota/firmware/{id}", api.AuthMiddleware(api.DeleteFirmware))
 	mux.HandleFunc("GET /api/v1/ota/firmware/{filename}", api.GetFirmwareBinary)
 
-	// User Authentication & Management (JWT)
+	// User Authentication, Mobile OTP Verification & Session Management (JWT + Rotating Refresh)
 	mux.HandleFunc("POST /api/v1/auth/register", api.Register)
+	mux.HandleFunc("POST /api/v1/auth/register/verify-otp", api.VerifyRegisterOTP)
+	mux.HandleFunc("POST /api/v1/auth/register/resend-otp", api.ResendRegisterOTP)
 	mux.HandleFunc("POST /api/v1/auth/login", api.Login)
+	mux.HandleFunc("GET /api/v1/auth/google/config", api.GetGoogleAuthConfig)
+	mux.HandleFunc("GET /api/v1/auth/google/start", api.GoogleAuthStart)
+	mux.HandleFunc("GET /api/v1/auth/google/callback", api.GoogleAuthCallback)
+	mux.HandleFunc("POST /api/v1/auth/google/exchange", api.GoogleAuthExchange)
+	mux.HandleFunc("POST /api/v1/auth/google/token", api.GoogleIDTokenLogin)
+	mux.HandleFunc("POST /api/v1/auth/password-reset/request", api.RequestPasswordReset)
+	mux.HandleFunc("POST /api/v1/auth/password-reset/resend-otp", api.ResendPasswordResetOTP)
+	mux.HandleFunc("POST /api/v1/auth/password-reset/confirm", api.ConfirmPasswordReset)
+	mux.HandleFunc("POST /api/v1/auth/user-id-recovery/request", api.RequestUserIDRecovery)
+	mux.HandleFunc("POST /api/v1/auth/user-id-recovery/resend-otp", api.ResendUserIDRecoveryOTP)
+	mux.HandleFunc("POST /api/v1/auth/user-id-recovery/confirm", api.ConfirmUserIDRecovery)
+	mux.HandleFunc("POST /api/v1/auth/refresh", api.RefreshSession)
+	mux.HandleFunc("POST /api/v1/auth/logout", api.Logout)
+	mux.HandleFunc("POST /api/v1/auth/logout-all", api.AuthMiddleware(api.LogoutAll))
 	mux.HandleFunc("GET /api/v1/auth/me", api.AuthMiddleware(api.GetMe))
+	mux.HandleFunc("PATCH /api/v1/auth/me", api.AuthMiddleware(api.UpdateProfile))
+	mux.HandleFunc("POST /api/v1/auth/change-password", api.AuthMiddleware(api.ChangePassword))
+	mux.HandleFunc("GET /api/v1/auth/sessions", api.AuthMiddleware(api.ListSessions))
+	mux.HandleFunc("DELETE /api/v1/auth/sessions/{id}", api.AuthMiddleware(api.RevokeSession))
+	mux.HandleFunc("POST /api/v1/auth/sse-ticket", api.AuthMiddleware(api.IssueSSETicket))
+	mux.HandleFunc("GET /api/v1/auth/audit", api.AuthMiddleware(api.GetAuthAuditLogs))
 	mux.HandleFunc("GET /api/v1/users", api.AuthMiddleware(api.GetUsers))
+	mux.HandleFunc("PATCH /api/v1/users/{id}/status", api.AuthMiddleware(api.AdminUpdateUserStatus))
+	mux.HandleFunc("POST /api/v1/users/{id}/revoke-sessions", api.AuthMiddleware(api.AdminRevokeUserSessions))
 	mux.HandleFunc("DELETE /api/v1/users/{id}", api.AuthMiddleware(api.DeleteUser))
 
 	// Guardrail Threshold Rules Engine
@@ -499,7 +530,7 @@ func main() {
 	mux.HandleFunc("POST /api/v1/notifications/fcm/test", api.AuthMiddleware(api.TestFCMPush))
 
 	// Redis L1 High-Speed Cache & In-Memory Performance Metrics
-	mux.HandleFunc("GET /api/v1/system/cache-stats", api.GetSystemCacheStats)
+	mux.HandleFunc("GET /api/v1/system/cache-stats", api.AuthMiddleware(api.GetSystemCacheStats))
 	mux.HandleFunc("POST /api/v1/system/cache-flush", api.AuthMiddleware(api.FlushSystemCache))
 
 	// Healthcheck & Root

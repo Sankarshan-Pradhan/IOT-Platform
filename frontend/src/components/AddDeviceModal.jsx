@@ -16,9 +16,7 @@ import {
 import {
   createProvisioningToken,
   fetchProvisioningTokens,
-  deleteProvisioningToken,
-  fetchProvisioningConfig,
-  getDeviceCACertDownloadUrl
+  deleteProvisioningToken
 } from '../api';
 
 export default function AddDeviceModal({
@@ -57,28 +55,15 @@ export default function AddDeviceModal({
   const [claimNamePrefix, setClaimNamePrefix] = useState('ESP32 Sensor');
   const [claimMaxUses, setClaimMaxUses] = useState(1);
   const [claimTtlMinutes, setClaimTtlMinutes] = useState(1440);
-  const [claimRequireMtls, setClaimRequireMtls] = useState(false);
   const [claimAllowReclaim, setClaimAllowReclaim] = useState(false);
-  const [provConfig, setProvConfig] = useState(null);
   const [generatedClaimToken, setGeneratedClaimToken] = useState('');
   const [provTokens, setProvTokens] = useState([]);
   const [isGeneratingClaim, setIsGeneratingClaim] = useState(false);
 
   const loadProvTokens = useCallback(async () => {
     if (!activeTenantId) return;
-    const [list, cfg] = await Promise.all([
-      fetchProvisioningTokens(activeTenantId),
-      fetchProvisioningConfig(),
-    ]);
+    const list = await fetchProvisioningTokens(activeTenantId);
     setProvTokens(list);
-    if (cfg) {
-      setProvConfig(cfg);
-      if (cfg.provisioning_mode === 'mtls_strict') {
-        setClaimRequireMtls(true);
-      } else if (cfg.provisioning_mode === 'token_only') {
-        setClaimRequireMtls(false);
-      }
-    }
   }, [activeTenantId]);
 
   const handleCopyText = (key, text) => {
@@ -206,7 +191,6 @@ export default function AddDeviceModal({
         name_prefix: claimNamePrefix.trim() || 'ESP32 Sensor',
         max_uses: Number(claimMaxUses) || 1,
         ttl_minutes: Number(claimTtlMinutes) || 1440,
-        require_mtls: claimRequireMtls,
         allow_reclaim: claimAllowReclaim,
       });
       if (res?.provisioning_token) {
@@ -303,7 +287,7 @@ export default function AddDeviceModal({
             }`}
           >
             <KeyRound className="w-3.5 h-3.5 text-amber-500" />
-            <span>Zero-Touch / mTLS</span>
+            <span>Claim Token</span>
           </button>
         </div>
 
@@ -638,20 +622,10 @@ export default function AddDeviceModal({
             <form onSubmit={handleCreateClaimToken} className="space-y-3">
               <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold">Zero-Touch Onboarding ({provConfig?.provisioning_mode || 'hybrid'})</span>
-                  {provConfig?.ca_available && (
-                    <a
-                      href={getDeviceCACertDownloadUrl()}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="px-2 py-0.5 rounded-md bg-white border border-amber-300 text-[10px] font-bold text-amber-900 hover:bg-amber-100"
-                    >
-                      Download Device CA (.crt)
-                    </a>
-                  )}
+                  <span className="font-bold">Zero-Touch Claim Token</span>
                 </div>
                 <p>
-                  Generate a short-lived bootstrap token so an ESP32 or simulator can claim either a classic <code className="font-mono font-bold">auth_token</code> or an AWS-style <code className="font-mono font-bold">X.509 mTLS</code> certificate via <code className="font-mono font-bold">POST /api/v1/devices/claim</code>.
+                  Generate a short-lived bootstrap token so an ESP32 or simulator can automatically register and receive a device <code className="font-mono font-bold">auth_token</code> via <code className="font-mono font-bold">POST /api/v1/devices/claim</code>.
                 </p>
               </div>
 
@@ -719,22 +693,7 @@ export default function AddDeviceModal({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                <label className={`flex items-center gap-2 p-2.5 rounded-xl border text-[11px] font-semibold cursor-pointer ${
-                  provConfig?.provisioning_mode === 'token_only'
-                    ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
-                    : 'bg-emerald-50/60 border-emerald-200 text-emerald-900'
-                }`}>
-                  <input
-                    type="checkbox"
-                    checked={claimRequireMtls}
-                    disabled={provConfig?.provisioning_mode === 'token_only' || provConfig?.provisioning_mode === 'mtls_strict'}
-                    onChange={(e) => setClaimRequireMtls(e.target.checked)}
-                    className="rounded border-slate-300 text-emerald-600"
-                  />
-                  <span>Require X.509 mTLS (CSR)</span>
-                </label>
-
+              <div className="pt-1">
                 <label className="flex items-center gap-2 p-2.5 rounded-xl border bg-slate-50 border-slate-200 text-[11px] font-semibold text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
@@ -778,13 +737,8 @@ export default function AddDeviceModal({
                   <p>2. Open <code className="font-mono font-bold">http://192.168.4.1</code>, enter Wi-Fi, Server IP, and paste this claim token.</p>
                 </div>
                 <div className="space-y-1 text-[10px] font-mono text-emerald-900 bg-white/80 p-2 rounded-lg border border-emerald-200">
-                  <p className="font-sans font-bold text-[10px] text-emerald-800 uppercase">Node Simulator Commands:</p>
-                  {!claimRequireMtls && (
-                    <p className="break-all">Token: go run firmware/tools/simulate_nodes.go -claim-token {generatedClaimToken}</p>
-                  )}
-                  {provConfig?.provisioning_mode !== 'token_only' && (
-                    <p className="break-all">mTLS:  go run firmware/tools/simulate_nodes.go -mtls -broker ssl://localhost:8883 -insecure -claim-token {generatedClaimToken}</p>
-                  )}
+                  <p className="font-sans font-bold text-[10px] text-emerald-800 uppercase">Node Simulator Command:</p>
+                  <p className="break-all">go run firmware/tools/simulate_nodes.go -claim-token {generatedClaimToken}</p>
                 </div>
               </div>
             )}

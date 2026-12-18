@@ -55,6 +55,19 @@ func TestCORSAndSecurityHeadersMiddleware(t *testing.T) {
 	if badRec.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Errorf("expected no Access-Control-Allow-Origin for disallowed origin, got %q", badRec.Header().Get("Access-Control-Allow-Origin"))
 	}
+
+	// Wildcard dev mode reflects explicit Origin with credentials so cross-origin Render/SPA requests work
+	wildHandler := corsAndSecurityMiddleware("*", inner)
+	wildReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	wildReq.Header.Set("Origin", "https://my-frontend.onrender.com")
+	wildRec := httptest.NewRecorder()
+	wildHandler.ServeHTTP(wildRec, wildReq)
+	if wildRec.Header().Get("Access-Control-Allow-Origin") != "https://my-frontend.onrender.com" {
+		t.Errorf("expected reflected Origin for wildcard CORS with Origin header, got %q", wildRec.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if wildRec.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Errorf("expected Access-Control-Allow-Credentials: true, got %q", wildRec.Header().Get("Access-Control-Allow-Credentials"))
+	}
 }
 
 func TestValidateProductionHosting(t *testing.T) {

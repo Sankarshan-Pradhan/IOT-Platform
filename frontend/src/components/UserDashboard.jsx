@@ -15,6 +15,7 @@ import GuardrailsModal from './GuardrailsModal';
 import DeviceControlPanel from './DeviceControlPanel';
 import MetricGauges from './MetricGauges';
 import RedisCacheWidget from './RedisCacheWidget';
+import AccountSecurityModal from './AccountSecurityModal';
 import { OnboardingBanner, EmptyDashboardState } from './OnboardingGuide';
 import { 
   fetchHealth, 
@@ -38,11 +39,12 @@ import {
   resolveAlarm, 
   deleteAlarm,
   fetchTelemetryStats,
-  triggerTelemetryPrune
+  triggerTelemetryPrune,
+  fetchSSETicket
 } from '../api';
 import { Sparkles, AlertCircle, Menu, Plus, Trash2, ArrowLeft, LayoutGrid, Gauge, WifiOff, History, KeyRound } from 'lucide-react';
 
-export default function UserDashboard({ currentUser, onLogout, adminUser, onBackToAdmin }) {
+export default function UserDashboard({ currentUser, onLogout, onUserUpdated, adminUser, onBackToAdmin }) {
   // Navigation tabs: 'tenants' (Workspaces) | 'dashboard' (Live Dashboard) | 'devices' (Clients) | 'channels' (Groups)
   const [activeTab, setActiveTab] = useState('tenants');
   const [isSidebarOpenMobile, setIsSidebarOpenMobile] = useState(false);
@@ -89,6 +91,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
   const [isAddTenantModalOpen, setIsAddTenantModalOpen] = useState(false);
   const [isAddChannelModalOpen, setIsAddChannelModalOpen] = useState(false);
   const [isGuardrailsOpen, setIsGuardrailsOpen] = useState(false);
+  const [isSecurityModalOpen, setIsSecurityModalOpen] = useState(false);
 
   // Guardrails & Alarms
   const [alarms, setAlarms] = useState([]);
@@ -157,175 +160,196 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
     setPrevHum(null);
   }, [currentUser?.id, activeTenant?.id]);
 
-  // Real-Time Server-Sent Events (SSE) Stream Subscriber
+  // Real-Time Server-Sent Events (SSE) Stream Subscriber (uses single-use SSE ticket)
   useEffect(() => {
     if (!activeTenant?.id) {
       setIsSSEConnected(false);
       return undefined;
     }
 
-    const token = sessionStorage.getItem('iot_jwt_token') || localStorage.getItem('iot_jwt_token');
-    const tenantParam = `&tenant_id=${encodeURIComponent(activeTenant.id)}`;
-    const sseUrl = `${import.meta.env.VITE_API_URL || ''}/api/v1/telemetry/stream?${token ? `token=${encodeURIComponent(token)}` : ''}${tenantParam}`;
+    let isCancelled = false;
     let eventSource = null;
+    let reconnectTimer = null;
 
-    try {
-      eventSource = new EventSource(sseUrl);
-
-      eventSource.addEventListener('connected', () => {
-        setIsSSEConnected(true);
-      });
-
-      eventSource.addEventListener('telemetry', (e) => {
-        try {
-          const lt = JSON.parse(e.data);
-          if (!lt || !lt.device_id) return;
-          if (!lt.tenant_id || lt.tenant_id !== activeTenant.id) return;
-
-          setLatestDataMap((prev) => {
-            const oldReading = prev[lt.device_id]?.payload;
-            const newReading = lt.payload;
-            if (oldReading && newReading && lt.device_id === selectedDeviceRef.current) {
-              setPrevTemp(oldReading.temperature_c ?? oldReading.temperature);
-              setPrevHum(oldReading.humidity_pct ?? oldReading.humidity);
-            }
-            return { ...prev, [lt.device_id]: lt };
-          });
-
-          if (lt.device_id === selectedDeviceRef.current) {
-            const newRecord = {
-              time: lt.time || new Date().toISOString(),
-              tenant_id: lt.tenant_id,
-              device_id: lt.device_id,
-              payload: lt.payload,
-            };
-            setHistoryData((prev) => {
-              const updated = [...prev, newRecord];
-              return updated.length > limit ? updated.slice(updated.length - limit) : updated;
-            });
-          }
-
-          if (secondDeviceRef.current && lt.device_id === secondDeviceRef.current) {
-            const newRecord = {
-              time: lt.time || new Date().toISOString(),
-              tenant_id: lt.tenant_id,
-              device_id: lt.device_id,
-              payload: lt.payload,
-            };
-            setSecondDeviceHistory((prev) => {
-              const updated = [...prev, newRecord];
-              return updated.length > limit ? updated.slice(updated.length - limit) : updated;
-            });
-          }
-
-          setDevices((prev) =>
-            prev.map((d) =>
-              d.device_id === lt.device_id
-                ? {
-                    ...d,
-                    status: 'online',
-                    ...(lt.payload?.firmware_version ? { firmware_version: lt.payload.firmware_version } : {}),
-                  }
-                : d
-            )
-          );
-
-          setLastPolledAt(new Date());
-        } catch (err) {
-          console.warn('[SSE] Error processing telemetry event:', err);
+    const connectSSE = async () => {
+      if (isCancelled) return;
+      try {
+        const ticket = await fetchSSETicket(activeTenant.id);
+        if (isCancelled || !ticket) {
+          setIsSSEConnected(false);
+          return;
         }
-      });
+        const tenantParam = `&tenant_id=${encodeURIComponent(activeTenant.id)}`;
+        const sseUrl = `${import.meta.env.VITE_API_URL || ''}/api/v1/telemetry/stream?ticket=${encodeURIComponent(ticket)}${tenantParam}`;
+        eventSource = new EventSource(sseUrl);
 
-      eventSource.addEventListener('alarm', (e) => {
-        try {
-          const alarm = JSON.parse(e.data);
-          if (!alarm || !alarm.id) return;
-          if (activeTenant?.id && alarm.tenant_id && alarm.tenant_id !== activeTenant.id) return;
+        eventSource.addEventListener('connected', () => {
+          if (!isCancelled) setIsSSEConnected(true);
+        });
 
-          setAlarms((prev) => {
-            const exists = prev.some((a) => a.id === alarm.id);
-            if (exists) {
-              return prev.map((a) => (a.id === alarm.id ? alarm : a));
-            }
-            return [alarm, ...prev];
-          });
-        } catch (err) {
-          console.warn('[SSE] Error processing alarm event:', err);
-        }
-      });
+        eventSource.addEventListener('telemetry', (e) => {
+          try {
+            const lt = JSON.parse(e.data);
+            if (!lt || !lt.device_id) return;
+            if (!lt.tenant_id || lt.tenant_id !== activeTenant.id) return;
 
-      eventSource.addEventListener('device_status', (e) => {
-        try {
-          const statusEvent = JSON.parse(e.data);
-          if (!statusEvent || !statusEvent.device_id) return;
-          if (activeTenant?.id && statusEvent.tenant_id && statusEvent.tenant_id !== activeTenant.id) return;
-          setDevices((prev) =>
-            prev.map((d) =>
-              d.device_id === statusEvent.device_id || d.id === statusEvent.device_id
-                ? { ...d, status: statusEvent.status, updated_at: statusEvent.updated_at }
-                : d
-            )
-          );
-          if (statusEvent.status !== 'online') {
             setLatestDataMap((prev) => {
-              if (!prev[statusEvent.device_id]) return prev;
-              const next = { ...prev };
-              delete next[statusEvent.device_id];
-              return next;
+              const oldReading = prev[lt.device_id]?.payload;
+              const newReading = lt.payload;
+              if (oldReading && newReading && lt.device_id === selectedDeviceRef.current) {
+                setPrevTemp(oldReading.temperature_c ?? oldReading.temperature);
+                setPrevHum(oldReading.humidity_pct ?? oldReading.humidity);
+              }
+              return { ...prev, [lt.device_id]: lt };
             });
-            if (statusEvent.device_id === selectedDeviceRef.current && !showOfflineHistory) {
-              setHistoryData([]);
-              setPrevTemp(null);
-              setPrevHum(null);
+
+            if (lt.device_id === selectedDeviceRef.current) {
+              const newRecord = {
+                time: lt.time || new Date().toISOString(),
+                tenant_id: lt.tenant_id,
+                device_id: lt.device_id,
+                payload: lt.payload,
+              };
+              setHistoryData((prev) => {
+                const updated = [...prev, newRecord];
+                return updated.length > limit ? updated.slice(updated.length - limit) : updated;
+              });
             }
+
+            if (secondDeviceRef.current && lt.device_id === secondDeviceRef.current) {
+              const newRecord = {
+                time: lt.time || new Date().toISOString(),
+                tenant_id: lt.tenant_id,
+                device_id: lt.device_id,
+                payload: lt.payload,
+              };
+              setSecondDeviceHistory((prev) => {
+                const updated = [...prev, newRecord];
+                return updated.length > limit ? updated.slice(updated.length - limit) : updated;
+              });
+            }
+
+            setDevices((prev) =>
+              prev.map((d) =>
+                d.device_id === lt.device_id
+                  ? {
+                      ...d,
+                      status: 'online',
+                      ...(lt.payload?.firmware_version ? { firmware_version: lt.payload.firmware_version } : {}),
+                    }
+                  : d
+              )
+            );
+
+            setLastPolledAt(new Date());
+          } catch (err) {
+            console.warn('[SSE] Error processing telemetry event:', err);
           }
-        } catch (err) {
-          console.warn('[SSE] Error processing device_status event:', err);
-        }
-      });
+        });
 
-      // Real-time FCM Mobile Push Alert Listener
-      eventSource.addEventListener('fcm_push', (e) => {
-        try {
-          const pushPayload = JSON.parse(e.data);
-          setFcmPushAlert(pushPayload);
-          setTimeout(() => setFcmPushAlert(null), 8000);
-        } catch (err) {
-          console.warn('[SSE] Error processing fcm_push event:', err);
-        }
-      });
+        eventSource.addEventListener('alarm', (e) => {
+          try {
+            const alarm = JSON.parse(e.data);
+            if (!alarm || !alarm.id) return;
+            if (activeTenant?.id && alarm.tenant_id && alarm.tenant_id !== activeTenant.id) return;
 
-      // Real-time Downlink Command Sent & ACK Listeners
-      eventSource.addEventListener('command_sent', (e) => {
-        try {
-          const cmd = JSON.parse(e.data);
-          if (!cmd) return;
-          if (activeTenant?.id && cmd.tenant_id && cmd.tenant_id !== activeTenant.id) return;
-          setLatestCommandEvent({ type: 'command_sent', data: cmd, seq: Date.now() });
-        } catch (err) {
-          console.warn('[SSE] Error processing command_sent event:', err);
-        }
-      });
+            setAlarms((prev) => {
+              const exists = prev.some((a) => a.id === alarm.id);
+              if (exists) {
+                return prev.map((a) => (a.id === alarm.id ? alarm : a));
+              }
+              return [alarm, ...prev];
+            });
+          } catch (err) {
+            console.warn('[SSE] Error processing alarm event:', err);
+          }
+        });
 
-      eventSource.addEventListener('command_ack', (e) => {
-        try {
-          const ack = JSON.parse(e.data);
-          if (!ack) return;
-          if (activeTenant?.id && ack.tenant_id && ack.tenant_id !== activeTenant.id) return;
-          setLatestCommandEvent({ type: 'command_ack', data: ack, seq: Date.now() });
-        } catch (err) {
-          console.warn('[SSE] Error processing command_ack event:', err);
-        }
-      });
+        eventSource.addEventListener('device_status', (e) => {
+          try {
+            const statusEvent = JSON.parse(e.data);
+            if (!statusEvent || !statusEvent.device_id) return;
+            if (activeTenant?.id && statusEvent.tenant_id && statusEvent.tenant_id !== activeTenant.id) return;
+            setDevices((prev) =>
+              prev.map((d) =>
+                d.device_id === statusEvent.device_id || d.id === statusEvent.device_id
+                  ? { ...d, status: statusEvent.status, updated_at: statusEvent.updated_at }
+                  : d
+              )
+            );
+            if (statusEvent.status !== 'online') {
+              setLatestDataMap((prev) => {
+                if (!prev[statusEvent.device_id]) return prev;
+                const next = { ...prev };
+                delete next[statusEvent.device_id];
+                return next;
+              });
+              if (statusEvent.device_id === selectedDeviceRef.current && !showOfflineHistory) {
+                setHistoryData([]);
+                setPrevTemp(null);
+                setPrevHum(null);
+              }
+            }
+          } catch (err) {
+            console.warn('[SSE] Error processing device_status event:', err);
+          }
+        });
 
-      eventSource.onerror = () => {
+        eventSource.addEventListener('fcm_push', (e) => {
+          try {
+            const pushPayload = JSON.parse(e.data);
+            setFcmPushAlert(pushPayload);
+            setTimeout(() => setFcmPushAlert(null), 8000);
+          } catch (err) {
+            console.warn('[SSE] Error processing fcm_push event:', err);
+          }
+        });
+
+        eventSource.addEventListener('command_sent', (e) => {
+          try {
+            const cmd = JSON.parse(e.data);
+            if (!cmd) return;
+            if (activeTenant?.id && cmd.tenant_id && cmd.tenant_id !== activeTenant.id) return;
+            setLatestCommandEvent({ type: 'command_sent', data: cmd, seq: Date.now() });
+          } catch (err) {
+            console.warn('[SSE] Error processing command_sent event:', err);
+          }
+        });
+
+        eventSource.addEventListener('command_ack', (e) => {
+          try {
+            const ack = JSON.parse(e.data);
+            if (!ack) return;
+            if (activeTenant?.id && ack.tenant_id && ack.tenant_id !== activeTenant.id) return;
+            setLatestCommandEvent({ type: 'command_ack', data: ack, seq: Date.now() });
+          } catch (err) {
+            console.warn('[SSE] Error processing command_ack event:', err);
+          }
+        });
+
+        eventSource.onerror = () => {
+          setIsSSEConnected(false);
+          if (eventSource) {
+            eventSource.close();
+            eventSource = null;
+          }
+          if (!isCancelled) {
+            reconnectTimer = setTimeout(connectSSE, 3000);
+          }
+        };
+      } catch {
         setIsSSEConnected(false);
-      };
-    } catch (e) {
-      setIsSSEConnected(false);
-    }
+        if (!isCancelled) {
+          reconnectTimer = setTimeout(connectSSE, 5000);
+        }
+      }
+    };
+
+    connectSSE();
 
     return () => {
+      isCancelled = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       if (eventSource) {
         eventSource.close();
       }
@@ -807,6 +831,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
               onOpenGuardrailsModal={() => setIsGuardrailsOpen(true)}
               currentUser={currentUser}
               onLogout={onLogout}
+              onOpenSecurityModal={!adminUser ? () => setIsSecurityModalOpen(true) : null}
               isSSEConnected={isSSEConnected}
               telemetryStats={telemetryStats}
               onPruneTelemetry={handlePruneTelemetry}
@@ -1109,7 +1134,7 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
                     className="px-3.5 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold flex items-center gap-1.5 transition shadow-xs cursor-pointer"
                   >
                     <KeyRound className="w-3.5 h-3.5 text-amber-600" />
-                    <span>Zero-Touch / mTLS</span>
+                    <span>Claim Token</span>
                   </button>
                   <button
                     onClick={() => handleOpenAddDevice('', 'new')}
@@ -1213,6 +1238,16 @@ export default function UserDashboard({ currentUser, onLogout, adminUser, onBack
         devices={devices}
         isAdmin={false}
       />
+
+      {!adminUser && (
+        <AccountSecurityModal
+          isOpen={isSecurityModalOpen}
+          onClose={() => setIsSecurityModalOpen(false)}
+          currentUser={currentUser}
+          onUserUpdated={onUserUpdated}
+          onForceLogout={onLogout}
+        />
+      )}
 
     </div>
   );
